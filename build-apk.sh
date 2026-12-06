@@ -14,15 +14,18 @@ KOTLIN_CP="$ROOT/tools/kotlinc/lib/kotlin-compiler.jar:$ROOT/tools/kotlinc/lib/k
 BUILD="$ROOT/.apkbuild"
 rm -rf "$BUILD"; mkdir -p "$BUILD/classes" "$BUILD/dex"
 
-# 1. Compile Kotlin
-java -Xmx1024m -cp "$KOTLIN_CP" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
-  -cp "$ROOT/tools/kotlinc/lib/kotlin-stdlib.jar:$SDK_JAR" \
-  -d "$BUILD/classes" "$ROOT/app/src/main/java/com/yugioh/swiss/"*.kt
-
-# 2. Link resources + manifest
+# 1. Link resources + manifest first: aapt2 --java generates R.java, which the
+# Kotlin code references (R.drawable.bg_yugi), so it must exist before kotlinc.
 "$BT/aapt2" compile --dir "$ROOT/app/src/main/res" -o "$BUILD/res.zip"
-"$BT/aapt2" link -o "$BUILD/base.apk" -I "$SDK_JAR" \
+"$BT/aapt2" link --java "$BUILD/gen" -o "$BUILD/base.apk" -I "$SDK_JAR" \
   --manifest "$ROOT/app/src/main/AndroidManifest.xml" "$BUILD/res.zip" --auto-add-overlay
+javac -encoding UTF-8 -cp "$SDK_JAR" -d "$BUILD/classes" \
+  "$BUILD/gen/com/yugioh/swiss/R.java"
+
+# 2. Compile Kotlin (R.class is on the classpath)
+java -Xmx1024m -cp "$KOTLIN_CP" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
+  -cp "$ROOT/tools/kotlinc/lib/kotlin-stdlib.jar:$SDK_JAR:$BUILD/classes" \
+  -d "$BUILD/classes" "$ROOT/app/src/main/java/com/yugioh/swiss/"*.kt
 
 # 3. Dex (app classes + kotlin stdlib)
 (cd "$BUILD/classes" && jar --create --file "$BUILD/app-classes.jar" -C "$BUILD/classes" .)

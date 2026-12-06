@@ -153,11 +153,184 @@ object Knockout {
         return seedMatches(winners)
     }
 
+    // ---------- v1.7: knockout-only mode (random draw) ----------
+    // No Swiss standings exist to seed from, so each round is drawn at
+    // random.
+    // v1.9: EVERY round is re-paired — as many players as possible play
+    // each round; only ONE player gets a bye when the remaining count is
+    // odd. (v1.8 padded the bracket UP to the next power of two, so 5
+    // players meant 3 byes in round 1 and only 2 players playing while 3
+    // watched — friends ended up watching.) The Swiss-to-KO bracket still
+    // uses the fixed power-of-two seeding (seedMatches / nextRoundMatches)
+    // — no byes are needed there, so clampCut is untouched.
+    /** One round of a random draw: shuffle, pair 1st vs last; if the count
+     *  is odd, one player (the last drawn) gets a bye — the bye match is
+     *  the LAST match of the round, so real matches come first. Empty
+     *  below 2 players. */
+    fun drawRound(players: List<Player>, random: Random = Random.Default): List<Match> {
+        if (players.size < 2) return emptyList()
+        val shuffled = players.shuffled(random)
+        val matches = mutableListOf<Match>()
+        var table = 1
+        val paired = if (shuffled.size % 2 == 1) shuffled.dropLast(1) else shuffled
+        var i = 0
+        var j = paired.size - 1
+        while (i < j) {
+            matches += Match(table = table++, p1Id = paired[i].id, p2Id = paired[j].id)
+            i++; j--
+        }
+        if (shuffled.size % 2 == 1) {
+            matches += Match(table = table, p1Id = shuffled.last().id, p2Id = null, bye = true)
+        }
+        return matches
+    }
+
+    /** Next round for a knockout-only tournament: the previous round's
+     *  winners (in table order) are re-drawn at random — same pairing rule
+     *  as drawRound, so an odd winner count leaves exactly one bye. The
+     *  bye is drawn AFTER the previous round is fully scored, so it can
+     *  never be known earlier. */
+    fun nextKoOnlyRound(previous: Round, byId: Map<String, Player>, random: Random = Random.Default): List<Match> {
+        val winners = previous.matches.mapNotNull { it.winnerId()?.let { id -> byId[id] } }
+        return drawRound(winners, random)
+    }
+
+    /** Re-draw the first round from its current participants (same players,
+     *  new random pairing — including who gets the bye). Used before any
+     *  knockout match has been played. */
+    fun redrawBracket(firstRound: Round, byId: Map<String, Player>, random: Random = Random.Default): List<Match> {
+        val participants = firstRound.matches.flatMap { listOfNotNull(it.p1Id, it.p2Id) }
+            .mapNotNull { byId[it] }
+        return drawRound(participants, random)
+    }
+
     /** Champion: winner of the single match in the last round, once it is played. */
     fun championId(t: Tournament): String? {
         if (t.knockoutRounds.isEmpty()) return null
         val last = t.knockoutRounds.last()
         if (last.matches.size != 1) return null
         return last.matches.first().winnerId()
+    }
+}
+
+/**
+ * Bracket (对阵图) geometry, pure and unit-testable. All values are in dp.
+ * Every match card has the same fixed height [cardH] and the gap between
+ * cards in the first round is [gap]. Round r's pitch doubles each round, so
+ * a match is always vertically centred on its two feeder matches:
+ * centre(r, i) is the midpoint of centre(r-1, 2i) and centre(r-1, 2i+1).
+ */
+object BracketLayout {
+    const val CARD_H = 92
+    const val GAP = 12
+    const val COLUMN_W = 170
+    const val CONNECTOR_W = 20
+    const val HEADER_H = 30
+
+    /** Number of matches in round [roundIndex] (0-based) of a [size] bracket. */
+    fun matchesInRound(size: Int, roundIndex: Int): Int {
+        var n = size / 2
+        repeat(roundIndex) { n /= 2 }
+        return n.coerceAtLeast(1)
+    }
+
+    /** Total height of a bracket column (the match area, header excluded). */
+    fun columnHeight(size: Int, cardH: Int = CARD_H, gap: Int = GAP): Int {
+        val unit = cardH + gap
+        return (size / 2) * unit - gap
+    }
+
+    /** Vertical centre of match [matchIndex] in round [roundIndex]. */
+    fun matchCenter(roundIndex: Int, matchIndex: Int, cardH: Int = CARD_H, gap: Int = GAP): Int {
+        val pitch = (cardH + gap) * (1 shl roundIndex)
+        // Cards sit at tops 0, pitch, 2*pitch, ... in round 0, so a card's
+        // centre is pitch/2 - gap/2 into its slot; each later round's pitch
+        // doubles, which keeps every match centred on its two feeders.
+        return (2 * matchIndex + 1) * pitch / 2 - gap / 2
+    }
+
+    /** Top edge of match [matchIndex] in round [roundIndex]. */
+    fun matchTop(roundIndex: Int, matchIndex: Int, cardH: Int = CARD_H, gap: Int = GAP): Int =
+        matchCenter(roundIndex, matchIndex, cardH, gap) - cardH / 2
+
+    /** (feeder1Centre, feeder2Centre, targetCentre) for the connector into
+     *  match [matchIndex] of round [roundIndex] (roundIndex >= 1). */
+    fun connectorYs(roundIndex: Int, matchIndex: Int, cardH: Int = CARD_H, gap: Int = GAP): Triple<Int, Int, Int> {
+        val y1 = matchCenter(roundIndex - 1, matchIndex * 2, cardH, gap)
+        val y2 = matchCenter(roundIndex - 1, matchIndex * 2 + 1, cardH, gap)
+        val yt = matchCenter(roundIndex, matchIndex, cardH, gap)
+        return Triple(y1, y2, yt)
+    }
+
+    // ---------- v1.9: dynamic (re-paired) bracket for knockout-only ----------
+    // Round sizes are NOT fixed powers of two: every round pairs as many
+    // remaining players as possible, with at most one bye (odd count).
+    // Round r's card count is ceil(players at round r / 2); the bye card
+    // (if any) is the LAST card of the round. A round r+1 real match is
+    // centred on its two feeder cards (2i, 2i+1) of round r; a bye card
+    // sits at the same height as its feeder (the last card of round r) —
+    // the bye player simply stays in place while the others play.
+    /** Card counts per round for a [playerCount]-player dynamic bracket,
+     *  e.g. 5 -> [3, 2, 1], 6 -> [3, 2, 1], 9 -> [5, 3, 2, 1]. */
+    fun dynamicRoundCounts(playerCount: Int): List<Int> {
+        if (playerCount < 2) return emptyList()
+        val counts = mutableListOf<Int>()
+        var n = playerCount
+        while (true) {
+            val cards = (n + 1) / 2
+            counts += cards
+            if (cards == 1) break
+            n = cards
+        }
+        return counts
+    }
+
+    /** Whether round [roundIndex] has a bye card (always the last card). */
+    fun dynamicRoundHasBye(playerCount: Int, roundIndex: Int, counts: List<Int>): Boolean {
+        val remaining = if (roundIndex == 0) playerCount else counts[roundIndex - 1]
+        return remaining % 2 == 1
+    }
+
+    /** Vertical centre of match [matchIndex] in round [roundIndex]. */
+    fun dynamicMatchCenter(counts: List<Int>, playerCount: Int, roundIndex: Int, matchIndex: Int, cardH: Int = CARD_H, gap: Int = GAP): Int {
+        if (roundIndex == 0) return matchIndex * (cardH + gap) + cardH / 2
+        val prev = roundIndex - 1
+        val isBye = dynamicRoundHasBye(playerCount, roundIndex, counts) && matchIndex == counts[roundIndex] - 1
+        return if (isBye) {
+            dynamicMatchCenter(counts, playerCount, prev, counts[prev] - 1, cardH, gap)
+        } else {
+            (dynamicMatchCenter(counts, playerCount, prev, matchIndex * 2, cardH, gap) +
+                dynamicMatchCenter(counts, playerCount, prev, matchIndex * 2 + 1, cardH, gap)) / 2
+        }
+    }
+
+    /** Top edge of match [matchIndex] in round [roundIndex]. */
+    fun dynamicMatchTop(counts: List<Int>, playerCount: Int, roundIndex: Int, matchIndex: Int, cardH: Int = CARD_H, gap: Int = GAP): Int =
+        dynamicMatchCenter(counts, playerCount, roundIndex, matchIndex, cardH, gap) - cardH / 2
+
+    /** Total height of a dynamic bracket column (the match area). */
+    fun dynamicColumnHeight(counts: List<Int>, playerCount: Int, cardH: Int = CARD_H, gap: Int = GAP): Int {
+        var maxBottom = 0
+        for (r in counts.indices) for (i in 0 until counts[r]) {
+            maxBottom = maxOf(maxBottom, dynamicMatchCenter(counts, playerCount, r, i, cardH, gap) + cardH / 2)
+        }
+        return maxBottom
+    }
+
+    /** (feeder1Centre, feeder2Centre, targetCentre) for the connector into
+     *  match [matchIndex] of round [roundIndex] (roundIndex >= 1). For a
+     *  bye card all three are the feeder's centre (a straight line). */
+    fun dynamicConnectorYs(counts: List<Int>, playerCount: Int, roundIndex: Int, matchIndex: Int, cardH: Int = CARD_H, gap: Int = GAP): Triple<Int, Int, Int> {
+        val prev = roundIndex - 1
+        val isBye = dynamicRoundHasBye(playerCount, roundIndex, counts) && matchIndex == counts[roundIndex] - 1
+        val (y1, y2) = if (isBye) {
+            val y = dynamicMatchCenter(counts, playerCount, prev, counts[prev] - 1, cardH, gap)
+            y to y
+        } else {
+            dynamicMatchCenter(counts, playerCount, prev, matchIndex * 2, cardH, gap) to
+                dynamicMatchCenter(counts, playerCount, prev, matchIndex * 2 + 1, cardH, gap)
+        }
+        val yt = dynamicMatchCenter(counts, playerCount, roundIndex, matchIndex, cardH, gap)
+        return Triple(y1, y2, yt)
     }
 }

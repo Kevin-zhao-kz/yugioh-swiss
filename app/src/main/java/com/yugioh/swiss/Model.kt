@@ -46,10 +46,23 @@ data class Tournament(
     val knockoutFinished: Boolean = false,
     // Knockout cut chosen at creation (v1.2): -1 = unset (old files: ask after Swiss),
     // 0 = no knockout, otherwise 2 / 4 / 8 / 16 / 32.
-    val knockoutCut: Int = -1
+    val knockoutCut: Int = -1,
+    // v1.7: knockout-only mode — no Swiss rounds at all, straight to a
+    // randomly drawn bracket. Old files (field missing) default to false,
+    // i.e. the existing Swiss flow.
+    val knockoutOnly: Boolean = false
 ) {
-    val started: Boolean get() = rounds.isNotEmpty()
+    // A tournament counts as started once it has Swiss rounds OR a drawn
+    // knockout bracket — for knockout-only tournaments the bracket draw is
+    // the start, so players can no longer be added/removed after it.
+    val started: Boolean get() = rounds.isNotEmpty() || knockoutStarted
     val knockoutStarted: Boolean get() = knockoutSize > 0
+    /** The bracket may be re-drawn only before any knockout match is played.
+     *  v1.8: bye matches count as played from the start (they advance
+     *  automatically), so they must NOT block the re-draw — only a real
+     *  scored match does. */
+    val knockoutCanRedraw: Boolean
+        get() = knockoutStarted && knockoutRounds.all { r -> r.matches.none { !it.bye && it.played } }
     /** All Swiss rounds generated and every match played. */
     val swissComplete: Boolean
         get() = rounds.isNotEmpty() && rounds.size >= totalRounds &&
@@ -85,6 +98,7 @@ fun Tournament.toJson(): JSONObject {
     o.put("knockoutFinished", knockoutFinished)
     o.put("knockoutRounds", roundsToJson(knockoutRounds))
     o.put("knockoutCut", knockoutCut)
+    o.put("knockoutOnly", knockoutOnly)
     return o
 }
 
@@ -141,7 +155,8 @@ fun tournamentFromJson(o: JSONObject): Tournament {
         knockoutRounds = roundsFromJson(o, "knockoutRounds"),
         knockoutDeclined = o.optBoolean("knockoutDeclined", false),
         knockoutFinished = o.optBoolean("knockoutFinished", false),
-        knockoutCut = o.optInt("knockoutCut", -1)
+        knockoutCut = o.optInt("knockoutCut", -1),
+        knockoutOnly = o.optBoolean("knockoutOnly", false)
     )
 }
 
@@ -153,6 +168,35 @@ fun validCutSizes(playerCount: Int): List<Int> =
 fun clampCut(requested: Int, playerCount: Int): Int {
     if (requested <= 0) return 0
     return validCutSizes(playerCount).filter { it <= requested }.maxOrNull() ?: 0
+}
+
+// ---------- v1.5: pure result application (unit-testable) ----------
+// v1.4 bug: score taps used the STALE Tournament captured when the view was
+// built, so each tap overwrote the stored tournament from the stale base and
+// only the last tapped score survived. The fix is to always apply a result to
+// the FRESH tournament (re-fetched from the store) — these pure helpers make
+// that application explicit and testable: applying them in sequence, each
+// time to the result of the previous application, keeps every score.
+/** Returns [t] with one Swiss match result set (bye matches are untouched). */
+fun withResult(t: Tournament, roundNumber: Int, matchId: String, p1Games: Int, p2Games: Int): Tournament {
+    val rounds = t.rounds.map { r ->
+        if (r.number != roundNumber) r
+        else r.copy(matches = r.matches.map { m ->
+            if (m.id == matchId && !m.bye) m.copy(p1Games = p1Games, p2Games = p2Games) else m
+        })
+    }
+    return t.copy(rounds = rounds)
+}
+
+/** Returns [t] with one knockout match result set (bye matches are untouched). */
+fun withKnockoutResult(t: Tournament, roundNumber: Int, matchId: String, p1Games: Int, p2Games: Int): Tournament {
+    val rounds = t.knockoutRounds.map { r ->
+        if (r.number != roundNumber) r
+        else r.copy(matches = r.matches.map { m ->
+            if (m.id == matchId && !m.bye) m.copy(p1Games = p1Games, p2Games = p2Games) else m
+        })
+    }
+    return t.copy(knockoutRounds = rounds)
 }
 
 /** Roster helper (pure, unit-testable): add a player to the saved roster, deduped by name. */

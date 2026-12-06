@@ -11,8 +11,8 @@ android {
         applicationId = "com.yugioh.swiss"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 10
+        versionName = "1.9"
     }
 
     buildTypes {

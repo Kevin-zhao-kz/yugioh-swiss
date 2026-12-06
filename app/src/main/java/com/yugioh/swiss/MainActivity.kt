@@ -2,9 +2,21 @@ package com.yugioh.swiss
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
+import android.graphics.drawable.StateListDrawable
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.TextUtils
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.os.Bundle
 import android.text.InputType
 import android.view.Gravity
@@ -30,15 +42,137 @@ private val C_WHITE = Color.parseColor("#F2F2F2")
 private val C_GREY = Color.parseColor("#B0B7D1")
 private val C_GREEN = Color.parseColor("#4CAF50")
 private val C_RED = Color.parseColor("#E57373")
+private val C_GOLD_LIGHT = Color.parseColor("#FFF6C9")
+private val C_GOLD_MID = Color.parseColor("#F5D76E")
+private val C_GOLD_DEEP = Color.parseColor("#9A7418")
+private val C_BRONZE = Color.parseColor("#6B4E0F")
+private val C_PLATE_TEXT = Color.parseColor("#241A02")
+private val C_DARK_PLATE_TOP = Color.parseColor("#4A5C9E")
+private val C_DARK_PLATE_BOT = Color.parseColor("#1B2342")
 
 class MainActivity : Activity() {
     private lateinit var store: Store
-    private var screen = 0 // 0 list, 1 settings, 2 detail
+    private var screen = 0 // 0 list, 1 settings, 2 detail, 3 roster
     private var detailId: String? = null
     private var tab = 0 // 0 players, 1 pairings, 2 standings
     private var koSize = 4 // knockout size selected in the prompt (2 / 4 / 8 / 16 / 32)
     private var createKoCut = 8 // knockout cut chosen when creating a tournament (0 = none)
     private val selectedRoster = mutableSetOf<String>() // roster ids picked for this tournament
+    // v1.4: scroll position of the last fully rendered screen, so a refresh
+    // (render()) does not jump back to the top. Only restored when the
+    // screen/tab/tournament are unchanged; navigation starts at the top.
+    private var lastScreen = -1
+    private var lastTab = -1
+    private var lastDetailId: String? = null
+    // v1.4: cached constant state of the background art. Reusing it avoids
+    // re-decoding the background on every render(), which was part of the flicker.
+    private var bgState: Drawable.ConstantState? = null
+    // v1.5: refresh the knockout "advance" button after a score is entered
+    // in place in the bracket (no full render(), so the screen does not jump).
+    // Set each time pairingsView() is built; bracket score taps invoke it.
+    private var refreshKoAdv: (() -> Unit)? = null
+    // v1.6: which bottom bar pairingsView() built for this render ("ko" /
+    // "done" / "swiss"). A Swiss score tap can flip swissComplete, changing
+    // the branch — the tap handler compares and re-renders when it changes,
+    // so the knockout prompt appears at once instead of only after the user
+    // exits and re-enters (v1.5 user-reported bug).
+    private var bottomBranch = ""
+
+    private fun bottomBranchOf(t: Tournament): String = when {
+        t.knockoutStarted -> "ko"
+        // v1.7: a knockout-only tournament with no bracket yet has its own
+        // bottom bar (draw & start) instead of the Swiss "generate round".
+        t.knockoutOnly -> "ko_draw"
+        t.swissComplete -> "done"
+        else -> "swiss"
+    }
+
+    // v1.6: winner marking — a ☆ before the name, gold + bold. A draw
+    // highlights nobody; an unplayed match highlights nobody either.
+    private fun paintWinnerName(nameTv: TextView, name: String, isWinner: Boolean, played: Boolean) {
+        nameTv.text = if (isWinner) "☆ $name" else name
+        nameTv.setTextColor(if (isWinner) C_GOLD_SOFT else if (played) C_GREY else C_WHITE)
+        nameTv.typeface = if (isWinner) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+    }
+
+    // Same winner marking for the Swiss match card, which shows both names
+    // in ONE TextView ("A  vs  B") — a span keeps the layout identical and
+    // only the winner's part turns gold + bold with a ☆. Loser stays
+    // white + bold, as before; a draw (1-1) marks neither player.
+    private fun matchNamesText(p1Name: String, p2Name: String, winnerId: String?, p1Id: String, p2Id: String): CharSequence {
+        val p1Text = if (winnerId == p1Id) "☆ $p1Name" else p1Name
+        val p2Text = if (winnerId == p2Id) "☆ $p2Name" else p2Name
+        val full = "$p1Text  vs  $p2Text"
+        val sp = SpannableString(full)
+        if (winnerId == p1Id) {
+            sp.setSpan(ForegroundColorSpan(C_GOLD_SOFT), 0, p1Text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sp.setSpan(StyleSpan(Typeface.BOLD), 0, p1Text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        if (winnerId == p2Id) {
+            val start = p1Text.length + 6 // "  vs  " is 6 chars
+            sp.setSpan(ForegroundColorSpan(C_GOLD_SOFT), start, start + p2Text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sp.setSpan(StyleSpan(Typeface.BOLD), start, start + p2Text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        return sp
+    }
+
+    // v1.5 (v1.4 bug fix): the Tournament captured when a view was built
+    // goes stale as soon as any score is saved, because Store replaces it
+    // with a new copy. Always re-fetch the fresh copy before mutating.
+    private fun fresh(t: Tournament): Tournament = store.tournament(t.id) ?: t
+
+    private fun findScrollView(v: View?): ScrollView? {
+        if (v == null) return null
+        if (v is ScrollView) return v
+        if (v is ViewGroup) {
+            for (i in 0 until v.childCount) {
+                val found = findScrollView(v.getChildAt(i))
+                if (found != null) return found
+            }
+        }
+        return null
+    }
+
+    // v1.5: draws the gold elbow connector lines between bracket columns.
+    // Each triple is (feeder1CentreY, feeder2CentreY, targetCentreY) in px,
+    // relative to the match area below the column headers.
+    // v1.8: brighter, higher-contrast lines — a dark-gold outline under a
+    // bright-gold core, so the elbows stand out against the dark background
+    // art. Stroke widths are density-scaled (dp, not raw px); the old 4px
+    // line was ~1.5dp on a dense screen.
+    private class BracketConnectorView(ctx: android.content.Context, private val connectors: List<Triple<Float, Float, Float>>) : View(ctx) {
+        private val density = resources.displayMetrics.density
+        private val outlinePaint = Paint().apply {
+            color = Color.parseColor("#7A5C14")
+            strokeWidth = 5.5f * density
+            style = Paint.Style.STROKE
+            isAntiAlias = true
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val paint = Paint().apply {
+            color = C_GOLD_SOFT
+            strokeWidth = 3f * density
+            style = Paint.Style.STROKE
+            isAntiAlias = true
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val midX = w / 2f
+            for ((y1, y2, yt) in connectors) {
+                // Outline first, bright core on top.
+                for (p in listOf(outlinePaint, paint)) {
+                    canvas.drawLine(0f, y1, midX, y1, p)
+                    canvas.drawLine(0f, y2, midX, y2, p)
+                    canvas.drawLine(midX, y1, midX, y2, p)
+                    canvas.drawLine(midX, yt, w, yt, p)
+                }
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -56,6 +190,40 @@ class MainActivity : Activity() {
         return d
     }
 
+    // ---------- Yu-Gi-Oh! card name-plate 3D buttons (v1.3) ----------
+    // Raised like the "卡名" name plate on a Yu-Gi-Oh! card: a dark bronze
+    // shadow layer shows at the bottom edge, a bright metallic gold gradient
+    // on top, dark text. Dark version for unselected / secondary buttons.
+    private fun plateLayer(gold: Boolean, pressed: Boolean, dim: Boolean = false): Drawable {
+        val shadow = GradientDrawable().apply {
+            setColor(if (gold) Color.parseColor("#4A3405") else Color.parseColor("#0A0E22"))
+            cornerRadius = dp(12).toFloat()
+        }
+        val colors = when {
+            dim && gold -> intArrayOf(Color.parseColor("#C9C2AC"), Color.parseColor("#9A9178"), Color.parseColor("#6E6752"))
+            dim -> intArrayOf(Color.parseColor("#4A4F66"), Color.parseColor("#2A2E42"))
+            gold && pressed -> intArrayOf(Color.parseColor("#E8C766"), Color.parseColor("#C9A227"), Color.parseColor("#8C6D1F"))
+            gold -> intArrayOf(C_GOLD_LIGHT, C_GOLD_MID, C_GOLD, C_GOLD_DEEP)
+            pressed -> intArrayOf(Color.parseColor("#2E3A6E"), Color.parseColor("#141B36"))
+            else -> intArrayOf(C_DARK_PLATE_TOP, Color.parseColor("#2A3560"), C_DARK_PLATE_BOT)
+        }
+        val face = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors).apply {
+            cornerRadius = dp(10).toFloat()
+            setStroke(dp(2), if (gold) C_BRONZE else C_GOLD)
+        }
+        return LayerDrawable(arrayOf(shadow, face)).apply {
+            setLayerInset(1, 0, 0, 0, dp(4))
+        }
+    }
+
+    private fun plateBackground(gold: Boolean): Drawable {
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), plateLayer(gold, pressed = true))
+            addState(intArrayOf(-android.R.attr.state_enabled), plateLayer(gold, pressed = false, dim = true))
+            addState(intArrayOf(), plateLayer(gold, pressed = false))
+        }
+    }
+
     private fun tv(text: String, sizeSp: Float = 16f, color: Int = C_WHITE, bold: Boolean = false): TextView {
         return TextView(this).apply {
             this.text = text
@@ -68,12 +236,21 @@ class MainActivity : Activity() {
     private fun goldButton(text: String, onClick: () -> Unit): Button {
         return Button(this).apply {
             this.text = text
-            setTextColor(Color.BLACK)
+            setTextColor(C_PLATE_TEXT)
             textSize = 16f
             typeface = Typeface.DEFAULT_BOLD
-            background = bg(C_GOLD, 12)
+            setShadowLayer(dp(1).toFloat(), 0f, dp(1).toFloat(), Color.parseColor("#FFF3C4"))
+            background = plateBackground(true)
             setOnClickListener { onClick() }
             minHeight = dp(52)
+        }
+    }
+
+    // Big bottom-screen button (v1.3): tall, full-width, large text.
+    private fun bigButton(text: String, onClick: () -> Unit): Button {
+        return goldButton(text, onClick).apply {
+            textSize = 20f
+            minHeight = dp(76)
         }
     }
 
@@ -83,7 +260,7 @@ class MainActivity : Activity() {
             setTextColor(C_GOLD_SOFT)
             textSize = 16f
             typeface = Typeface.DEFAULT_BOLD
-            background = bg(C_SURFACE2, 12)
+            background = plateBackground(false)
             setOnClickListener { onClick() }
             minHeight = dp(52)
         }
@@ -94,8 +271,9 @@ class MainActivity : Activity() {
             this.text = text
             textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(if (selected) Color.BLACK else C_WHITE)
-            background = bg(if (selected) C_GOLD else C_SURFACE2, 10)
+            setTextColor(if (selected) C_PLATE_TEXT else C_WHITE)
+            if (selected) setShadowLayer(dp(1).toFloat(), 0f, dp(1).toFloat(), Color.parseColor("#FFF3C4"))
+            background = plateBackground(selected)
             setOnClickListener { onClick() }
             minHeight = dp(44)
         }
@@ -135,10 +313,40 @@ class MainActivity : Activity() {
 
     // ---------- render ----------
     private fun render() {
+        // v1.4 BUG FIX — root cause of the shake + jump-to-top: every click
+        // called render(), which rebuilt the WHOLE view hierarchy with
+        // setContentView(frame), created a brand-new ScrollView starting at
+        // scrollY = 0, and re-decoded the background art. So remember the
+        // scroll position when we stay on the same screen/tab/tournament,
+        // and restore it after the new hierarchy is laid out.
+        val sameView = screen == lastScreen && tab == lastTab && detailId == lastDetailId
+        val restoreY = if (sameView) findScrollView(findViewById(android.R.id.content))?.scrollY ?: -1 else -1
+        // Full-screen background (v1.8): Dark Magician + Yugi on a starry
+        // background (vertical art, so CENTER_CROP crops very little on a
+        // phone); a dark scrim keeps text and buttons readable.
+        val frame = FrameLayout(this)
+        frame.addView(ImageView(this).apply {
+            // v1.4: reuse the cached background instead of re-decoding it.
+            val cachedState = bgState
+            if (cachedState != null) {
+                setImageDrawable(cachedState.newDrawable())
+            } else {
+                val d = resources.getDrawable(R.drawable.bg_yugi, theme)
+                bgState = d.constantState
+                setImageDrawable(d)
+            }
+            scaleType = ImageView.ScaleType.CENTER_CROP
+        }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        frame.addView(View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#D90B1026"), Color.parseColor("#800B1026"), Color.parseColor("#D90B1026"))
+            )
+        }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(C_BG)
         }
+        frame.addView(root, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         // Top bar
         val bar = row().apply {
             setBackgroundColor(C_SURFACE)
@@ -154,34 +362,49 @@ class MainActivity : Activity() {
         bar.addView(tv(store.t("app_title"), 22f, C_GOLD_SOFT, true).apply {
             layoutParams = lpW(1f)
         })
-        bar.addView(tv(store.t("settings"), 16f, C_WHITE).apply {
+        bar.addView(tv("⚙️ ${store.t("settings")}", 16f, C_WHITE).apply {
             setOnClickListener { screen = 1; render() }
         })
         root.addView(bar)
 
-        when (screen) {
-            0 -> root.addView(listView())
-            1 -> root.addView(settingsView())
+        val content: View = when (screen) {
+            0 -> listView()
+            1 -> settingsView()
             2 -> {
                 val t = detailId?.let { store.tournament(it) }
                 if (t == null) { screen = 0; render(); return }
-                root.addView(detailView(t))
+                detailView(t)
             }
+            else -> rosterView()
         }
-        setContentView(root)
+        // v1.4 (item 1): the content view used to be added with no layout
+        // params, so it defaulted to WRAP_CONTENT height — the list never
+        // filled the screen and the bottom button bar sat right under the
+        // content in the middle of the screen (v1.3 screenshot). Fill the
+        // whole screen so the pinned bottom bar really sits at the bottom,
+        // empty list or long list alike.
+        content.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        root.addView(content)
+        setContentView(frame)
+        lastScreen = screen; lastTab = tab; lastDetailId = detailId
+        if (restoreY > 0) {
+            val sv = findScrollView(frame)
+            sv?.post { sv.scrollTo(0, restoreY) }
+        }
     }
 
     // ---------- list ----------
     private fun listView(): View {
-        val frame = FrameLayout(this)
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val scroll = ScrollView(this)
-        val col = LinearLayout(this).apply {
+        val inner = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
         val list = store.tournaments
         if (list.isEmpty()) {
-            col.addView(tv(store.t("no_tournaments"), 17f, C_GREY).apply { gravity = Gravity.CENTER })
+            inner.addView(tv(store.t("no_tournaments"), 17f, C_GREY).apply { gravity = Gravity.CENTER })
         } else {
             list.forEach { t ->
                 val c = card()
@@ -191,33 +414,68 @@ class MainActivity : Activity() {
                     setOnClickListener { confirmDelete(t) }
                 })
                 c.addView(titleRow)
-                c.addView(tv("${t.date} • ${t.players.size} ${store.t("player_count")} • ${store.t("rounds")}: ${if (t.totalRounds > 0) t.totalRounds.toString() else store.t("rounds_auto")} • ${when { t.knockoutCut > 0 -> store.tf("knockout_cut_set", t.knockoutCut); t.knockoutCut == 0 -> store.t("knockout_cut_none"); else -> store.t("knockout_cut_unset") }}", 14f, C_GREY))
+                c.addView(tv("${t.date} • ${t.players.size} ${store.t("player_count")} • ${if (t.knockoutOnly) store.t("knockout_only") else "${store.t("rounds")}: ${if (t.totalRounds > 0) t.totalRounds.toString() else store.t("rounds_auto")} • ${when { t.knockoutCut > 0 -> store.tf("knockout_cut_set", t.knockoutCut); t.knockoutCut == 0 -> store.t("knockout_cut_none"); else -> store.t("knockout_cut_unset") }}"}", 14f, C_GREY))
                 c.addView(tv(when {
                     t.finished -> store.t("finished")
                     t.started -> store.t("in_progress")
                     else -> store.t("not_started")
                 }, 14f, if (t.finished) C_GREEN else C_GOLD_SOFT, true))
                 c.setOnClickListener { detailId = t.id; tab = 0; screen = 2; koSize = if (t.knockoutCut > 0) t.knockoutCut else if (t.players.size >= 4) 4 else 2; selectedRoster.clear(); render() }
-                col.addView(c)
-                col.addView(space(12))
+                inner.addView(c)
+                inner.addView(space(12))
             }
         }
-        scroll.addView(col)
-        frame.addView(scroll)
-        val fab = Button(this).apply {
-            text = "+"
-            textSize = 30f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.BLACK)
-            background = bg(C_GOLD, 28)
-            setOnClickListener { showCreateDialog() }
+        scroll.addView(inner)
+        col.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        // Bottom bar (v1.3): big "添加选手" directly above big "新建比赛".
+        // v1.7: "新建比赛" is split in two halves — left 淘汰赛 (knockout
+        // only), right 瑞士轮 (the existing Swiss flow). Same gold plate
+        // style and height, still pinned to the very bottom.
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = bg(Color.parseColor("#CC161D3A"), 14)
+            setPadding(dp(16), dp(14), dp(16), dp(16))
         }
-        val fabLp = FrameLayout.LayoutParams(dp(64), dp(64)).apply {
-            gravity = Gravity.BOTTOM or Gravity.END
-            setMargins(0, 0, dp(20), dp(20))
+        val addPlayers = bigButton(store.t("add_player")) { screen = 3; render() }
+        addPlayers.layoutParams = lpW()
+        bottom.addView(addPlayers)
+        bottom.addView(space(12))
+        val createRow = row()
+        val koBtn = bigButton(store.t("knockout")) { showCreateKnockoutDialog() }.apply {
+            textSize = 18f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) }
         }
-        frame.addView(fab, fabLp)
-        return frame
+        val swissBtn = bigButton(store.t("swiss")) { showCreateDialog() }.apply {
+            textSize = 18f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(6) }
+        }
+        createRow.addView(koBtn)
+        createRow.addView(swissBtn)
+        bottom.addView(createRow)
+        col.addView(bottom)
+        return col
+    }
+
+    // v1.7: knockout-only creation — name only. No rounds, no knockout cut:
+    // the bracket is drawn at random once players are added.
+    private fun showCreateKnockoutDialog() {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        val nameEd = edit(store.t("tournament_name_hint"))
+        col.addView(nameEd)
+        col.addView(space(10))
+        col.addView(tv(store.t("ko_only_create_note"), 14f, C_GREY))
+        AlertDialog.Builder(this)
+            .setTitle(store.t("knockout_only"))
+            .setView(col)
+            .setPositiveButton(store.t("create")) { _, _ ->
+                val tr = store.createKnockoutTournament(nameEd.text.toString())
+                detailId = tr.id; tab = 0; screen = 2; selectedRoster.clear(); render()
+            }
+            .setNegativeButton(store.t("cancel"), null)
+            .show()
     }
 
     private fun showCreateDialog() {
@@ -240,7 +498,7 @@ class MainActivity : Activity() {
             koChips.forEach { (size, b) ->
                 val selected = createKoCut == size
                 b.setTextColor(if (selected) Color.BLACK else C_WHITE)
-                b.background = bg(if (selected) C_GOLD else C_SURFACE2, 10)
+                b.background = plateBackground(selected)
             }
         }
         koOptions.forEachIndexed { idx, size ->
@@ -300,9 +558,20 @@ class MainActivity : Activity() {
         col.addView(tv(store.t("about"), 14f, C_GREY))
         col.addView(space(8))
         col.addView(tv(store.t("min_players_note"), 14f, C_GREY))
-        col.addView(space(20))
-        // Saved player roster management
+        scroll.addView(col)
+        return scroll
+    }
+
+    // ---------- roster (moved out of Settings in v1.3) ----------
+    private fun rosterView(): View {
+        val scroll = ScrollView(this)
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(20), dp(20), dp(20))
+        }
         col.addView(tv(store.t("roster"), 20f, C_WHITE, true))
+        col.addView(space(4))
+        col.addView(tv(store.t("roster_hint"), 13f, C_GREY))
         col.addView(space(12))
         if (store.roster.isEmpty()) {
             col.addView(tv(store.t("no_saved_players"), 15f, C_GREY))
@@ -348,13 +617,21 @@ class MainActivity : Activity() {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         col.addView(tv(t.name, 20f, C_WHITE, true).apply { setPadding(dp(16), dp(12), dp(16), dp(4)) })
         col.addView(tv("${t.date} • ${t.players.size} ${store.t("player_count")}", 14f, C_GREY).apply { setPadding(dp(16), 0, dp(16), 0) })
-        col.addView(tv(when { t.knockoutCut > 0 -> store.tf("knockout_cut_set", t.knockoutCut); t.knockoutCut == 0 -> store.t("knockout_cut_none"); else -> store.t("knockout_cut_unset") }, 14f, C_GOLD_SOFT, true).apply { setPadding(dp(16), dp(4), dp(16), 0) })
+        col.addView(tv(when {
+            // v1.7: a knockout-only tournament shows its mode (and the
+            // bracket size once drawn) instead of a Swiss knockout cut.
+            t.knockoutOnly && t.knockoutStarted -> store.tf("knockout_cut_set", t.knockoutSize)
+            t.knockoutOnly -> store.t("knockout_only")
+            t.knockoutCut > 0 -> store.tf("knockout_cut_set", t.knockoutCut)
+            t.knockoutCut == 0 -> store.t("knockout_cut_none")
+            else -> store.t("knockout_cut_unset")
+        }, 14f, C_GOLD_SOFT, true).apply { setPadding(dp(16), dp(4), dp(16), 0) })
         if (t.finished) {
             val label = if (t.knockoutFinished) store.t("knockout_finished") else store.t("tournament_finished")
             col.addView(tv("★ $label", 16f, C_GOLD_SOFT, true).apply { setPadding(dp(16), dp(8), dp(16), 0) })
         }
         val tabs = row().apply { setPadding(dp(16), dp(12), dp(16), dp(12)) }
-        listOf(store.t("players") to 0, store.t("pairings") to 1, store.t("standings") to 2).forEach { (label, idx) ->
+        listOf("👥 ${store.t("players")}" to 0, "⚔️ ${store.t("pairings")}" to 1, "🏆 ${store.t("standings")}" to 2).forEach { (label, idx) ->
             val b = chip(label, tab == idx) { tab = idx; render() }
             b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 if (idx > 0) leftMargin = dp(8)
@@ -362,11 +639,16 @@ class MainActivity : Activity() {
             tabs.addView(b)
         }
         col.addView(tabs)
-        when (tab) {
-            0 -> col.addView(playersView(t))
-            1 -> col.addView(pairingsView(t))
-            2 -> col.addView(standingsView(t))
+        val tabView = when (tab) {
+            0 -> playersView(t)
+            1 -> pairingsView(t)
+            else -> standingsView(t)
         }
+        // v1.4: let the tab content fill the space below the tabs, so the
+        // pairings bottom bar (generate round / knockout) is pinned at the
+        // bottom instead of floating under the content.
+        tabView.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        col.addView(tabView)
         return col
     }
 
@@ -381,7 +663,7 @@ class MainActivity : Activity() {
             val deckEd = edit(store.t("deck_hint"))
             col.addView(nameEd); col.addView(space(8)); col.addView(deckEd); col.addView(space(10))
             val add = goldButton(store.t("add_player")) {
-                val err = store.addPlayer(t, nameEd.text.toString(), deckEd.text.toString())
+                val err = store.addPlayer(fresh(t), nameEd.text.toString(), deckEd.text.toString())
                 if (err != null) toast(store.t(err)) else render()
             }
             add.layoutParams = lpW()
@@ -393,14 +675,23 @@ class MainActivity : Activity() {
             col.addView(space(4))
             col.addView(tv(store.t("select_saved_players"), 13f, C_GREY))
             col.addView(space(10))
+            var addSelBtn: Button? = null
             if (available.isEmpty()) {
                 col.addView(tv(store.t("no_saved_players"), 14f, C_GREY))
             } else {
                 available.forEach { rp ->
                     val label = if (rp.deck.isNotBlank()) "${rp.name} (${rp.deck})" else rp.name
-                    val b = chip("${if (selectedRoster.contains(rp.id)) "✓ " else "＋ "}$label", selectedRoster.contains(rp.id)) {
+                    val b = chip("${if (selectedRoster.contains(rp.id)) "✓ " else "＋ "}$label", selectedRoster.contains(rp.id)) {}
+                    // v1.4: repaint this chip in place, no full render().
+                    // (listener set after creation so it can reference b)
+                    b.setOnClickListener {
                         if (selectedRoster.contains(rp.id)) selectedRoster.remove(rp.id) else selectedRoster.add(rp.id)
-                        render()
+                        val sel = selectedRoster.contains(rp.id)
+                        b.text = "${if (sel) "✓ " else "＋ "}$label"
+                        b.setTextColor(if (sel) C_PLATE_TEXT else C_WHITE)
+                        if (sel) b.setShadowLayer(dp(1).toFloat(), 0f, dp(1).toFloat(), Color.parseColor("#FFF3C4")) else b.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+                        b.background = plateBackground(sel)
+                        addSelBtn?.isEnabled = selectedRoster.isNotEmpty()
                     }
                     b.layoutParams = lpW()
                     col.addView(b)
@@ -408,15 +699,29 @@ class MainActivity : Activity() {
                 }
                 col.addView(space(6))
                 val addSel = goldButton(store.t("add_selected")) {
-                    store.addPlayersFromRoster(t, selectedRoster.toList())
+                    store.addPlayersFromRoster(fresh(t), selectedRoster.toList())
                     selectedRoster.clear()
                     render()
                 }
                 addSel.layoutParams = lpW()
                 addSel.isEnabled = selectedRoster.isNotEmpty()
+                addSelBtn = addSel
                 col.addView(addSel)
             }
             col.addView(space(16))
+            // v1.7: knockout-only — draw the bracket once players are in.
+            // The draw shuffles the players at random; after it, the
+            // tournament counts as started and players can no longer change.
+            if (t.knockoutOnly && !t.knockoutStarted) {
+                val draw = goldButton(store.t("draw_and_start")) {
+                    val err = store.startKnockoutOnly(fresh(t))
+                    if (err != null) toast(store.t(err)) else { tab = 1; render() }
+                }
+                draw.layoutParams = lpW()
+                draw.isEnabled = t.players.size >= 2
+                col.addView(draw)
+                col.addView(space(16))
+            }
         }
         t.players.forEachIndexed { i, p ->
             val c = card()
@@ -429,7 +734,7 @@ class MainActivity : Activity() {
             if (!t.started && !t.finished) {
                 r.addView(tv(store.t("remove"), 15f, C_RED).apply {
                     setOnClickListener {
-                        val err = store.removePlayer(t, p.id)
+                        val err = store.removePlayer(fresh(t), p.id)
                         if (err != null) toast(store.t(err)) else render()
                     }
                 })
@@ -438,7 +743,7 @@ class MainActivity : Activity() {
             col.addView(c)
             col.addView(space(8))
         }
-        col.addView(tv(store.t("min_players_note"), 13f, C_GREY))
+        col.addView(tv(if (t.knockoutOnly) store.t("ko_only_note") else store.t("min_players_note"), 13f, C_GREY))
         scroll.addView(col)
         return scroll
     }
@@ -452,7 +757,10 @@ class MainActivity : Activity() {
             c.addView(tv("${p1?.name ?: "?"} — ${store.t("bye")}", 17f, C_WHITE, true))
             c.addView(tv(store.t("bye_points"), 14f, C_GREEN))
         } else {
-            c.addView(tv("${p1?.name ?: "?"}  vs  ${p2?.name ?: "?"}", 17f, C_WHITE, true))
+            // v1.6: winner gets a ☆ + gold highlight (draw: neither player).
+            val namesTv = tv("", 17f, C_WHITE, true)
+            namesTv.text = matchNamesText(p1?.name ?: "?", p2?.name ?: "?", m.winnerId(), m.p1Id, m.p2Id ?: "")
+            c.addView(namesTv)
             c.addView(space(10))
             val btnRow = row()
             // Knockout must have a winner: no draw (1-1) option.
@@ -461,15 +769,49 @@ class MainActivity : Activity() {
             } else {
                 listOf(Triple("2-0", 2, 0), Triple("2-1", 2, 1), Triple("1-1", 1, 1), Triple("1-2", 1, 2), Triple("0-2", 0, 2))
             }
+            val notPlayedTv = tv(store.t("not_played"), 13f, C_GREY)
             options.forEach { (label, g1, g2) ->
                 val selected = m.played && m.p1Games == g1 && m.p2Games == g2
                 val b = chip(label, selected) {
-                    if (!t.finished) {
-                        if (isKnockout) {
-                            val err = store.setKnockoutResult(t, roundNumber, m.id, g1, g2)
-                            if (err != null) toast(store.t(err)) else render()
+                    // v1.5: re-fetch the FRESH tournament first. In v1.4 this
+                    // handler used the stale `t` captured when the view was
+                    // built, so each tap overwrote the stored tournament from
+                    // the stale base and only the last tapped score survived.
+                    val cur = fresh(t)
+                    if (!cur.finished) {
+                        val err = if (isKnockout) {
+                            store.setKnockoutResult(cur, roundNumber, m.id, g1, g2)
                         } else {
-                            store.setResult(t, roundNumber, m.id, g1, g2); render()
+                            store.setResult(cur, roundNumber, m.id, g1, g2)
+                            null
+                        }
+                        if (err != null) { toast(store.t(err)); return@chip }
+                        // v1.6: repaint this match's winner marking in place
+                        // (☆ + gold on the winner, nobody on a 1-1 draw).
+                        val w2 = if (g1 > g2) m.p1Id else if (g2 > g1) m.p2Id else null
+                        namesTv.text = matchNamesText(p1?.name ?: "?", p2?.name ?: "?", w2, m.p1Id, m.p2Id ?: "")
+                        // v1.4 BUG FIX: do NOT render() the whole screen for
+                        // a score tap — that rebuilt everything and jumped
+                        // to the top. Just repaint this match's buttons.
+                        options.forEachIndexed { idx, (_, g1b, g2b) ->
+                            val child = btnRow.getChildAt(idx) as? Button ?: return@forEachIndexed
+                            val sel = g1b == g1 && g2b == g2
+                            child.setTextColor(if (sel) C_PLATE_TEXT else C_WHITE)
+                            if (sel) child.setShadowLayer(dp(1).toFloat(), 0f, dp(1).toFloat(), Color.parseColor("#FFF3C4")) else child.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+                            child.background = plateBackground(sel)
+                        }
+                        notPlayedTv.visibility = View.GONE
+                        // v1.6: this tap may have changed which bottom bar
+                        // applies (e.g. the last Swiss round just completed,
+                        // so the knockout prompt must appear now). Compare
+                        // against the branch this render was built with; if
+                        // it changed, re-render — render() restores scrollY
+                        // on the same screen/tab/tournament (v1.4), so the
+                        // screen still does not jump.
+                        val updatedT = store.tournament(t.id)
+                        if (updatedT != null && bottomBranchOf(updatedT) != bottomBranch) {
+                            render()
+                            return@chip
                         }
                     }
                 }
@@ -477,12 +819,346 @@ class MainActivity : Activity() {
                 btnRow.addView(b)
             }
             c.addView(btnRow)
-            if (!m.played) c.addView(tv(store.t("not_played"), 13f, C_GREY))
+            if (!m.played) c.addView(notPlayedTv)
         }
         return c
     }
 
+    // ---------- knockout bracket (对阵图, v1.5) ----------
+    // Columns left -> right, one per knockout round, then the champion column.
+    // A match card is always centred on its two feeder matches (see
+    // BracketLayout), with gold elbow connector lines between columns.
+    // Rounds not yet generated show "待定" placeholder cards. Tapping a real
+    // match opens a score dialog (BO3, no draw in knockout).
+    private fun bracketView(t: Tournament): View {
+        val byId = t.players.associateBy { it.id }
+        val hScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = true }
+        val row = row().apply { setPadding(dp(16), 0, dp(16), dp(8)) }
+        if (t.knockoutOnly) {
+            // v1.9: dynamic bracket — rounds are re-paired each round, so
+            // round sizes are not fixed powers of two. knockoutSize holds
+            // the player count; each round's card count comes from the
+            // round counts, and labels are generic round numbers (the last
+            // round is still 决赛). Connectors and tap-to-score are the
+            // same as the fixed bracket below.
+            val counts = BracketLayout.dynamicRoundCounts(t.knockoutSize)
+            val totalRounds = counts.size.coerceAtLeast(1)
+            val colH = BracketLayout.dynamicColumnHeight(counts, t.knockoutSize)
+            for (roundIndex in 0 until totalRounds) {
+                val round = t.knockoutRounds.firstOrNull { it.number == roundIndex + 1 }
+                row.addView(dynamicBracketColumn(t, roundIndex, round, byId, counts, colH))
+                val connectors: List<Triple<Int, Int, Int>> = if (roundIndex == totalRounds - 1) {
+                    val y = BracketLayout.dynamicMatchCenter(counts, t.knockoutSize, roundIndex, 0)
+                    listOf(Triple(y, y, y))
+                } else {
+                    (0 until counts[roundIndex + 1]).map { i ->
+                        BracketLayout.dynamicConnectorYs(counts, t.knockoutSize, roundIndex + 1, i)
+                    }
+                }
+                row.addView(bracketConnectorColumn(connectors, colH))
+            }
+            row.addView(dynamicChampionColumn(t, byId, counts, colH))
+            hScroll.addView(row)
+            return hScroll
+        }
+        val size = t.knockoutSize
+        val totalRounds = Knockout.totalRoundsFor(size).coerceAtLeast(1)
+        val colH = BracketLayout.columnHeight(size)
+        for (roundIndex in 0 until totalRounds) {
+            val round = t.knockoutRounds.firstOrNull { it.number == roundIndex + 1 }
+            row.addView(bracketColumn(t, roundIndex, round, byId, colH))
+            // Connector into the next column (next round, or the champion column).
+            val connectors: List<Triple<Int, Int, Int>> = if (roundIndex == totalRounds - 1) {
+                val y = BracketLayout.matchCenter(roundIndex, 0)
+                listOf(Triple(y, y, y))
+            } else {
+                (0 until BracketLayout.matchesInRound(size, roundIndex + 1)).map { i ->
+                    BracketLayout.connectorYs(roundIndex + 1, i)
+                }
+            }
+            row.addView(bracketConnectorColumn(connectors, colH))
+        }
+        row.addView(championColumn(t, byId, colH, totalRounds))
+        hScroll.addView(row)
+        return hScroll
+    }
+
+    private fun bracketColumn(t: Tournament, roundIndex: Int, round: Round?, byId: Map<String, Player>, colH: Int): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(dp(BracketLayout.COLUMN_W), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        col.addView(tv(store.t(Knockout.stageKey(t.knockoutSize, roundIndex)), 14f, C_GOLD_SOFT, true).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(BracketLayout.HEADER_H))
+            gravity = Gravity.CENTER
+        })
+        val area = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(colH))
+        }
+        val count = BracketLayout.matchesInRound(t.knockoutSize, roundIndex)
+        for (i in 0 until count) {
+            val top = BracketLayout.matchTop(roundIndex, i)
+            val prevBottom = if (i == 0) 0 else BracketLayout.matchTop(roundIndex, i - 1) + BracketLayout.CARD_H
+            val spacerH = top - prevBottom
+            if (spacerH > 0) area.addView(space(spacerH))
+            val m = round?.matches?.getOrNull(i)
+            if (m != null) area.addView(bracketMatchCard(t, roundIndex + 1, m, byId))
+            else area.addView(bracketPlaceholderCard())
+        }
+        col.addView(area)
+        return col
+    }
+
+    // v1.9: one column of a DYNAMIC knockout-only bracket. Same structure
+    // as bracketColumn, but the card count / positions come from the
+    // dynamic round counts, and the header is a generic round number
+    // ("第 N 轮") except the last round, which is still 决赛.
+    private fun dynamicBracketColumn(t: Tournament, roundIndex: Int, round: Round?, byId: Map<String, Player>, counts: List<Int>, colH: Int): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(dp(BracketLayout.COLUMN_W), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val isFinal = roundIndex == counts.size - 1
+        val label = if (isFinal) store.t("final") else store.tf("round", roundIndex + 1)
+        col.addView(tv(label, 14f, C_GOLD_SOFT, true).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(BracketLayout.HEADER_H))
+            gravity = Gravity.CENTER
+        })
+        val area = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(colH))
+        }
+        // v1.9: real matches first, the bye card last — the dynamic layout
+        // expects the bye to be the last card of the round. New draws
+        // already store it last; this also fixes the display of a v1.8
+        // save, where byes were stored first (padded bracket).
+        val ordered = round?.matches?.sortedBy { if (it.bye) 1 else 0 }
+        val count = counts[roundIndex]
+        for (i in 0 until count) {
+            val top = BracketLayout.dynamicMatchTop(counts, t.knockoutSize, roundIndex, i)
+            val prevBottom = if (i == 0) 0 else BracketLayout.dynamicMatchTop(counts, t.knockoutSize, roundIndex, i - 1) + BracketLayout.CARD_H
+            val spacerH = top - prevBottom
+            if (spacerH > 0) area.addView(space(spacerH))
+            val m = ordered?.getOrNull(i)
+            if (m != null) area.addView(bracketMatchCard(t, roundIndex + 1, m, byId))
+            else area.addView(bracketPlaceholderCard())
+        }
+        col.addView(area)
+        return col
+    }
+
+    // v1.9: champion column for a dynamic bracket — same gold champion
+    // card, positioned at the final round's centre.
+    private fun dynamicChampionColumn(t: Tournament, byId: Map<String, Player>, counts: List<Int>, colH: Int): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(dp(BracketLayout.COLUMN_W), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        col.addView(tv("🏆 ${store.t("champion")}", 14f, C_GOLD_SOFT, true).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(BracketLayout.HEADER_H))
+            gravity = Gravity.CENTER
+        })
+        val area = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(colH))
+        }
+        val top = BracketLayout.dynamicMatchTop(counts, t.knockoutSize, counts.size - 1, 0)
+        if (top > 0) area.addView(space(top))
+        val champName = t.knockoutChampionId?.let { byId[it]?.name } ?: store.t("tbd")
+        val champ = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(BracketLayout.CARD_H))
+            background = plateBackground(true)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            gravity = Gravity.CENTER
+        }
+        champ.addView(tv("🏆", 22f, C_PLATE_TEXT, true).apply { gravity = Gravity.CENTER })
+        champ.addView(tv(champName, 16f, C_PLATE_TEXT, true).apply {
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        area.addView(champ)
+        col.addView(area)
+        return col
+    }
+
+    private fun bracketConnectorColumn(connectors: List<Triple<Int, Int, Int>>, colH: Int): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(dp(BracketLayout.CONNECTOR_W), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        col.addView(space(BracketLayout.HEADER_H))
+        val view = BracketConnectorView(this, connectors.map { (y1, y2, yt) ->
+            Triple(dp(y1).toFloat(), dp(y2).toFloat(), dp(yt).toFloat())
+        })
+        view.layoutParams = LinearLayout.LayoutParams(dp(BracketLayout.CONNECTOR_W), dp(colH))
+        col.addView(view)
+        return col
+    }
+
+    private fun bracketPlayerRow(nameTv: TextView, gamesTv: TextView): View {
+        val r = row()
+        nameTv.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        gamesTv.apply {
+            layoutParams = LinearLayout.LayoutParams(dp(30), ViewGroup.LayoutParams.WRAP_CONTENT)
+            gravity = Gravity.END
+        }
+        r.addView(nameTv)
+        r.addView(gamesTv)
+        return r
+    }
+
+    private fun bracketMatchCard(t: Tournament, roundNumber: Int, m: Match, byId: Map<String, Player>): View {
+        val p1 = byId[m.p1Id]
+        val p2 = m.p2Id?.let { byId[it] }
+        val c = card().apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(BracketLayout.CARD_H))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        // v1.8: a bye match (knockout-only draw with a non-power-of-two
+        // player count). The player advances automatically — no score to
+        // enter, so the card shows the ☆ winner + "轮空，直接晋级" and has
+        // no tap-to-score handler. (A bye's p1Games is -1, so the normal
+        // score row below would print "-1" — it must not run for byes.)
+        if (m.bye) {
+            val name1 = tv(p1?.name ?: "?", 15f)
+            paintWinnerName(name1, p1?.name ?: "?", true, true)
+            c.addView(bracketPlayerRow(name1, tv("", 15f, C_GOLD_SOFT, true)))
+            c.addView(space(4))
+            c.addView(tv(store.t("ko_bye_advances"), 14f, C_GOLD_SOFT, true).apply { gravity = Gravity.CENTER })
+            c.addView(space(4))
+            c.addView(tv(store.t("bye"), 12f, C_GREY).apply { gravity = Gravity.CENTER })
+            return c
+        }
+        val winner = m.winnerId()
+        // v1.6: winner gets a ☆ + gold + bold (same marking as Swiss cards).
+        val name1 = tv(p1?.name ?: "?", 15f)
+        paintWinnerName(name1, p1?.name ?: "?", winner == m.p1Id, m.played)
+        val games1 = tv(if (m.played) "${m.p1Games}" else "–", 15f, C_GOLD_SOFT, true)
+        val name2 = tv(p2?.name ?: "?", 15f)
+        paintWinnerName(name2, p2?.name ?: "?", winner == m.p2Id, m.played)
+        val games2 = tv(if (m.played) "${m.p2Games}" else "–", 15f, C_GOLD_SOFT, true)
+        c.addView(bracketPlayerRow(name1, games1))
+        c.addView(space(4))
+        c.addView(bracketPlayerRow(name2, games2))
+        c.addView(space(4))
+        c.addView(tv(if (m.played) "" else store.t("not_played"), 12f, C_GREY).apply {
+            visibility = if (m.played) View.GONE else View.VISIBLE
+        })
+        if (!t.finished) {
+            c.setOnClickListener {
+                showKoScoreDialog(t, roundNumber, m, byId, name1, games1, name2, games2)
+            }
+        }
+        return c
+    }
+
+    private fun bracketPlaceholderCard(): View {
+        val c = card().apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(BracketLayout.CARD_H))
+            background = bg(C_SURFACE2, 14)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        val tbd = store.t("tbd")
+        c.addView(tv("$tbd vs $tbd", 14f, C_GREY).apply { gravity = Gravity.CENTER })
+        c.addView(space(8))
+        c.addView(tv(store.t("not_played"), 13f, C_GREY).apply { gravity = Gravity.CENTER })
+        return c
+    }
+
+    private fun championColumn(t: Tournament, byId: Map<String, Player>, colH: Int, totalRounds: Int): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(dp(BracketLayout.COLUMN_W), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        col.addView(tv("🏆 ${store.t("champion")}", 14f, C_GOLD_SOFT, true).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(BracketLayout.HEADER_H))
+            gravity = Gravity.CENTER
+        })
+        val area = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(colH))
+        }
+        val top = BracketLayout.matchTop(totalRounds - 1, 0)
+        if (top > 0) area.addView(space(top))
+        val champName = t.knockoutChampionId?.let { byId[it]?.name } ?: store.t("tbd")
+        val champ = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(BracketLayout.CARD_H))
+            background = plateBackground(true)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            gravity = Gravity.CENTER
+        }
+        champ.addView(tv("🏆", 22f, C_PLATE_TEXT, true).apply { gravity = Gravity.CENTER })
+        champ.addView(tv(champName, 16f, C_PLATE_TEXT, true).apply {
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        area.addView(champ)
+        col.addView(area)
+        return col
+    }
+
+    /** Score dialog for one knockout match: BO3, no draw. Repaints the tapped
+     *  card in place (no full render, so the bracket does not jump). */
+    private fun showKoScoreDialog(t: Tournament, roundNumber: Int, m: Match, byId: Map<String, Player>,
+                                  name1: TextView, games1: TextView, name2: TextView, games2: TextView) {
+        val p1 = byId[m.p1Id]
+        val p2 = m.p2Id?.let { byId[it] }
+        val title = "${p1?.name ?: "?"} vs ${p2?.name ?: "?"}"
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        val btnRow = row()
+        var dialog: AlertDialog? = null
+        val options = listOf(Triple("2-0", 2, 0), Triple("2-1", 2, 1), Triple("1-2", 1, 2), Triple("0-2", 0, 2))
+        options.forEach { (label, g1, g2) ->
+            val selected = m.played && m.p1Games == g1 && m.p2Games == g2
+            val b = chip(label, selected) {
+                // v1.5: fresh tournament first (same stale-copy bug as Swiss scores).
+                val cur = fresh(t)
+                if (cur.finished) { dialog?.dismiss(); return@chip }
+                val err = store.setKnockoutResult(cur, roundNumber, m.id, g1, g2)
+                if (err != null) { toast(store.t(err)); return@chip }
+                val updated = store.tournament(t.id)
+                    ?.knockoutRounds?.firstOrNull { it.number == roundNumber }
+                    ?.matches?.firstOrNull { it.id == m.id }
+                if (updated != null) {
+                    games1.text = "${updated.p1Games}"
+                    games2.text = "${updated.p2Games}"
+                    // v1.6: winner gets a ☆ + gold + bold, in place.
+                    val w = updated.winnerId()
+                    paintWinnerName(name1, p1?.name ?: "?", w == updated.p1Id, true)
+                    paintWinnerName(name2, p2?.name ?: "?", w == updated.p2Id, true)
+                }
+                dialog?.dismiss()
+                refreshKoAdv?.invoke()
+            }
+            b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(3); rightMargin = dp(3) }
+            btnRow.addView(b)
+        }
+        col.addView(btnRow)
+        dialog = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(col)
+            .setNegativeButton(store.t("cancel"), null)
+            .create()
+        dialog.show()
+    }
+
     private fun pairingsView(t: Tournament): View {
+        refreshKoAdv = null // only set below, when a knockout is in progress
+        // v1.6: remember which bottom bar this render builds, so a score tap
+        // can tell whether the branch changed (e.g. Swiss just completed).
+        bottomBranch = bottomBranchOf(t)
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val scroll = ScrollView(this)
         val inner = LinearLayout(this).apply {
@@ -490,22 +1166,34 @@ class MainActivity : Activity() {
             setPadding(dp(16), 0, dp(16), dp(8))
         }
         val byId = t.players.associateBy { it.id }
-        // Knockout bracket first (newest stage at the top), then Swiss rounds newest-first.
+        // v1.5: knockout is shown as a bracket (对阵图), not a list.
+        // Swiss rounds stay as the newest-first list below it.
         if (t.knockoutStarted) {
             inner.addView(tv(store.t("knockout"), 19f, C_GOLD_SOFT, true))
+            inner.addView(tv(store.t("tap_match_to_score"), 13f, C_GREY))
             inner.addView(space(8))
-            t.knockoutRounds.sortedByDescending { it.number }.forEach { round ->
-                val stageKey = Knockout.stageKey(t.knockoutSize, round.number - 1)
-                inner.addView(tv(store.t(stageKey), 17f, C_WHITE, true))
-                inner.addView(space(8))
-                round.matches.forEach { m ->
-                    inner.addView(matchCard(t, round.number, m, true, byId))
-                    inner.addView(space(8))
+            // v1.7: re-draw while no knockout match has been played yet.
+            // Same players, new random pairing; gone once a score is in.
+            if (t.knockoutOnly && t.knockoutCanRedraw) {
+                val redraw = outlineButton(store.t("redraw")) {
+                    val err = store.redrawKnockout(fresh(t))
+                    if (err != null) toast(store.t(err)) else render()
                 }
+                redraw.layoutParams = lpW()
+                inner.addView(redraw)
+                inner.addView(space(8))
             }
+            inner.addView(bracketView(t))
+            inner.addView(space(8))
         }
         if (t.rounds.isEmpty()) {
-            inner.addView(tv(store.t("not_started"), 16f, C_GREY))
+            if (t.knockoutOnly && !t.knockoutStarted) {
+                // v1.7: no bracket yet — explain the draw here; the draw
+                // button itself lives in the pinned bottom bar below.
+                inner.addView(tv(store.t("ko_only_hint"), 14f, C_GREY))
+            } else {
+                inner.addView(tv(store.t("not_started"), 16f, C_GREY))
+            }
         }
         t.rounds.sortedByDescending { it.number }.forEach { round ->
             inner.addView(tv(store.tf("round", round.number), 19f, C_GOLD_SOFT, true))
@@ -528,13 +1216,44 @@ class MainActivity : Activity() {
                     val allPlayed = last != null && last.matches.all { it.played }
                     val isFinal = last != null && last.matches.size == 1
                     val adv = goldButton(if (isFinal) store.t("finish_tournament") else store.t("generate_next_knockout")) {
-                        val err = store.advanceKnockout(t)
+                        val err = store.advanceKnockout(fresh(t))
                         if (err != null) toast(store.t(err)) else render()
                     }
                     adv.layoutParams = lpW()
                     adv.isEnabled = allPlayed
                     bottom.addView(adv)
-                    if (!allPlayed) bottom.addView(tv(store.t("enter_results_first"), 13f, C_GREY).apply { setPadding(0, dp(8), 0, 0) })
+                    val koHint = tv(store.t("enter_results_first"), 13f, C_GREY).apply { setPadding(0, dp(8), 0, 0) }
+                    koHint.visibility = if (allPlayed) View.GONE else View.VISIBLE
+                    bottom.addView(koHint)
+                    // v1.5: bracket scores are entered in place (dialog, no
+                    // render), so refresh this button/hint from fresh state
+                    // after each score tap instead of waiting for a render.
+                    // v1.6: also refresh the label — once the final is
+                    // generated the button must say "finish" instead of
+                    // "generate next round" (same stale-bar family of bug).
+                    refreshKoAdv = {
+                        val cur = fresh(t)
+                        val l = cur.knockoutRounds.lastOrNull()
+                        val all = l != null && l.matches.all { it.played }
+                        val final = l != null && l.matches.size == 1
+                        adv.isEnabled = all
+                        adv.text = if (final) store.t("finish_tournament") else store.t("generate_next_knockout")
+                        koHint.visibility = if (all) View.GONE else View.VISIBLE
+                    }
+                }
+                t.knockoutOnly -> {
+                    // v1.7: knockout-only, no bracket drawn yet — draw it
+                    // here. (knockoutStarted is the first branch, so this
+                    // is only reached pre-draw.)
+                    val draw = goldButton(store.t("draw_and_start")) {
+                        val err = store.startKnockoutOnly(fresh(t))
+                        if (err != null) toast(store.t(err)) else render()
+                    }
+                    draw.layoutParams = lpW()
+                    draw.isEnabled = t.players.size >= 2
+                    bottom.addView(draw)
+                    bottom.addView(space(8))
+                    bottom.addView(tv(store.t("ko_only_hint"), 13f, C_GREY))
                 }
                 t.swissComplete -> {
                     if (t.knockoutCut == 0) {
@@ -543,7 +1262,7 @@ class MainActivity : Activity() {
                             AlertDialog.Builder(this)
                                 .setTitle(store.t("finish_tournament"))
                                 .setMessage(store.t("finish_confirm"))
-                                .setPositiveButton(store.t("finish_tournament")) { _, _ -> store.finishTournament(t); render() }
+                                .setPositiveButton(store.t("finish_tournament")) { _, _ -> store.finishTournament(fresh(t)); render() }
                                 .setNegativeButton(store.t("cancel"), null)
                                 .show()
                         }
@@ -569,24 +1288,33 @@ class MainActivity : Activity() {
                         qc.addView(tv(store.t("knockout_size"), 14f, C_GREY))
                         qc.addView(space(10))
                         val sizeRow = row()
+                        val sizeChips = mutableMapOf<Int, Button>()
                         validSizes.forEach { size ->
                             val b = chip(store.tf("top_n", size), koSize == size) {
-                                koSize = size; render()
+                                koSize = size
+                                // v1.4: repaint the chips in place, no full render().
+                                sizeChips.forEach { (s2, b2) ->
+                                    val sel = s2 == koSize
+                                    b2.setTextColor(if (sel) C_PLATE_TEXT else C_WHITE)
+                                    if (sel) b2.setShadowLayer(dp(1).toFloat(), 0f, dp(1).toFloat(), Color.parseColor("#FFF3C4")) else b2.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+                                    b2.background = plateBackground(sel)
+                                }
                             }
                             b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(3); rightMargin = dp(3) }
+                            sizeChips[size] = b
                             sizeRow.addView(b)
                         }
                         qc.addView(sizeRow)
                         qc.addView(space(12))
                         val start = goldButton(store.t("start_knockout")) {
-                            val err = store.startKnockout(t, koSize)
+                            val err = store.startKnockout(fresh(t), koSize)
                             if (err != null) toast(store.t(err)) else render()
                         }
                         start.layoutParams = lpW()
                         qc.addView(start)
                         qc.addView(space(8))
                         val no = outlineButton(store.t("no_knockout")) {
-                            store.declineKnockout(t); render()
+                            store.declineKnockout(fresh(t)); render()
                         }
                         no.layoutParams = lpW()
                         qc.addView(no)
@@ -595,7 +1323,7 @@ class MainActivity : Activity() {
                 }
                 else -> {
                     val gen = goldButton(store.t("generate_round")) {
-                        val err = store.generateRound(t)
+                        val err = store.generateRound(fresh(t))
                         if (err != null) toast(store.t(err)) else render()
                     }
                     gen.layoutParams = lpW()
@@ -606,7 +1334,7 @@ class MainActivity : Activity() {
                         AlertDialog.Builder(this)
                             .setTitle(store.t("finish_tournament"))
                             .setMessage(store.t("finish_confirm"))
-                            .setPositiveButton(store.t("finish_tournament")) { _, _ -> store.finishTournament(t); render() }
+                            .setPositiveButton(store.t("finish_tournament")) { _, _ -> store.finishTournament(fresh(t)); render() }
                             .setNegativeButton(store.t("cancel"), null)
                             .show()
                     }
@@ -633,6 +1361,39 @@ class MainActivity : Activity() {
         } else if (t.finished && standings.isNotEmpty()) {
             col.addView(tv("🏆 ${store.t("champion")}: ${standings.first().player.name}", 20f, C_GOLD_SOFT, true))
             col.addView(space(12))
+        }
+        // v1.7: a knockout-only tournament has no Swiss points — show each
+        // player's knockout record (wins • losses) instead of the points
+        // table. The champion (if any) is already shown above.
+        if (t.knockoutOnly) {
+            val wins = mutableMapOf<String, Int>()
+            val losses = mutableMapOf<String, Int>()
+            for (round in t.knockoutRounds) for (m in round.matches) {
+                // v1.8: a bye is not a win — the player just advances.
+                if (m.bye || !m.played) continue
+                val w = m.winnerId() ?: continue
+                val loser = if (w == m.p1Id) m.p2Id else m.p1Id
+                wins[w] = (wins[w] ?: 0) + 1
+                if (loser != null) losses[loser] = (losses[loser] ?: 0) + 1
+            }
+            val ordered = t.players.sortedWith(
+                compareByDescending<Player> { wins[it.id] ?: 0 }
+                    .thenBy { losses[it.id] ?: 0 }
+                    .thenBy { it.name }
+            )
+            ordered.forEachIndexed { i, p ->
+                val c = card()
+                val rowView = row()
+                rowView.addView(tv("${i + 1}", 16f, C_GOLD, true).apply { width = dp(32) })
+                val champ = koChampion?.id == p.id
+                rowView.addView(tv(if (champ) "☆ ${p.name}" else p.name, 16f, if (champ) C_GOLD_SOFT else C_WHITE, champ).apply { layoutParams = lpW(1f) })
+                rowView.addView(tv("${wins[p.id] ?: 0}${store.t("wins")} • ${losses[p.id] ?: 0}${store.t("losses")}", 15f, C_GREY))
+                c.addView(rowView)
+                col.addView(c)
+                col.addView(space(6))
+            }
+            scroll.addView(col)
+            return scroll
         }
         val header = row().apply {
             background = bg(C_SURFACE2, 8)
