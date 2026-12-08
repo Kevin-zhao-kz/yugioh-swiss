@@ -233,7 +233,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun goldButton(text: String, onClick: () -> Unit): Button {
+    private fun goldButton(text: String, iconRes: Int? = null, onClick: () -> Unit): Button {
         return Button(this).apply {
             this.text = text
             setTextColor(C_PLATE_TEXT)
@@ -241,14 +241,15 @@ class MainActivity : Activity() {
             typeface = Typeface.DEFAULT_BOLD
             setShadowLayer(dp(1).toFloat(), 0f, dp(1).toFloat(), Color.parseColor("#FFF3C4"))
             background = plateBackground(true)
+            if (iconRes != null) withIcon(this, iconRes, C_PLATE_TEXT)
             setOnClickListener { onClick() }
             minHeight = dp(52)
         }
     }
 
     // Big bottom-screen button (v1.3): tall, full-width, large text.
-    private fun bigButton(text: String, onClick: () -> Unit): Button {
-        return goldButton(text, onClick).apply {
+    private fun bigButton(text: String, iconRes: Int? = null, onClick: () -> Unit): Button {
+        return goldButton(text, iconRes, onClick).apply {
             textSize = 20f
             minHeight = dp(76)
         }
@@ -277,6 +278,49 @@ class MainActivity : Activity() {
             setOnClickListener { onClick() }
             minHeight = dp(44)
         }
+    }
+
+    // v2.0: vector icons. The drawables are drawn black and tinted here to
+    // match the text next to them (gold on a selected tab, dark on a gold
+    // button); set as compound drawables so the plate button styling is kept.
+    private fun iconDrawable(res: Int, color: Int): Drawable {
+        val d = resources.getDrawable(res, theme).mutate()
+        d.setTint(color)
+        return d
+    }
+
+    private fun withIcon(v: TextView, res: Int, color: Int) {
+        v.setCompoundDrawablesWithIntrinsicBounds(iconDrawable(res, color), null, null, null)
+        v.compoundDrawablePadding = dp(6)
+    }
+
+    // v2.0: repaint one quick-score chip in place (same look as chip()).
+    private fun paintScoreChip(b: Button, selected: Boolean) {
+        b.setTextColor(if (selected) C_PLATE_TEXT else C_WHITE)
+        if (selected) b.setShadowLayer(dp(1).toFloat(), 0f, dp(1).toFloat(), Color.parseColor("#FFF3C4")) else b.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+        b.background = plateBackground(selected)
+    }
+
+    // v2.0: one quick-score row — a player's name + "2-0" / "2-1" chips for
+    // that player. [current] is the recorded (p1Games, p2Games), or null if
+    // the match is unplayed. Chips are collected in [out] when given, so the
+    // caller can repaint the selected state in place after a tap.
+    private fun quickScoreRow(name: String, scores: List<QuickScore>, current: Pair<Int, Int>?, onTap: (QuickScore) -> Unit, out: MutableList<Pair<Button, QuickScore>>? = null): View {
+        val r = row()
+        r.addView(tv(name, 14f, C_GREY).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER_VERTICAL
+        })
+        scores.forEach { q ->
+            val selected = current != null && current.first == q.p1Games && current.second == q.p2Games
+            val b = chip(q.label, selected) { onTap(q) }
+            b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(3); rightMargin = dp(3) }
+            r.addView(b)
+            out?.add(b to q)
+        }
+        return r
     }
 
     private fun edit(hint: String, inputType: Int = InputType.TYPE_CLASS_TEXT): EditText {
@@ -362,7 +406,9 @@ class MainActivity : Activity() {
         bar.addView(tv(store.t("app_title"), 22f, C_GOLD_SOFT, true).apply {
             layoutParams = lpW(1f)
         })
-        bar.addView(tv("⚙️ ${store.t("settings")}", 16f, C_WHITE).apply {
+        bar.addView(tv(store.t("settings"), 16f, C_WHITE).apply {
+            // v2.0: real vector gear icon instead of the ⚙️ emoji.
+            withIcon(this, R.drawable.ic_settings, C_GOLD)
             setOnClickListener { screen = 1; render() }
         })
         root.addView(bar)
@@ -436,16 +482,16 @@ class MainActivity : Activity() {
             background = bg(Color.parseColor("#CC161D3A"), 14)
             setPadding(dp(16), dp(14), dp(16), dp(16))
         }
-        val addPlayers = bigButton(store.t("add_player")) { screen = 3; render() }
+        val addPlayers = bigButton(store.t("add_player"), R.drawable.ic_add_player) { screen = 3; render() }
         addPlayers.layoutParams = lpW()
         bottom.addView(addPlayers)
         bottom.addView(space(12))
         val createRow = row()
-        val koBtn = bigButton(store.t("knockout")) { showCreateKnockoutDialog() }.apply {
+        val koBtn = bigButton(store.t("knockout"), R.drawable.ic_knockout) { showCreateKnockoutDialog() }.apply {
             textSize = 18f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) }
         }
-        val swissBtn = bigButton(store.t("swiss")) { showCreateDialog() }.apply {
+        val swissBtn = bigButton(store.t("swiss"), R.drawable.ic_swiss) { showCreateDialog() }.apply {
             textSize = 18f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(6) }
         }
@@ -602,7 +648,7 @@ class MainActivity : Activity() {
         val rNameEd = edit(store.t("player_name_hint"))
         val rDeckEd = edit(store.t("deck_hint"))
         col.addView(rNameEd); col.addView(space(8)); col.addView(rDeckEd); col.addView(space(10))
-        val rAdd = goldButton(store.t("add_player")) {
+        val rAdd = goldButton(store.t("add_player"), R.drawable.ic_add_player) {
             val err = store.addRosterPlayer(rNameEd.text.toString(), rDeckEd.text.toString())
             if (err != null) toast(store.t(err)) else render()
         }
@@ -631,8 +677,10 @@ class MainActivity : Activity() {
             col.addView(tv("★ $label", 16f, C_GOLD_SOFT, true).apply { setPadding(dp(16), dp(8), dp(16), 0) })
         }
         val tabs = row().apply { setPadding(dp(16), dp(12), dp(16), dp(12)) }
-        listOf("👥 ${store.t("players")}" to 0, "⚔️ ${store.t("pairings")}" to 1, "🏆 ${store.t("standings")}" to 2).forEach { (label, idx) ->
+        // v2.0: real vector icons instead of the 👥 / ⚔️ / 🏆 emoji.
+        listOf(Triple(R.drawable.ic_players, store.t("players"), 0), Triple(R.drawable.ic_pairings, store.t("pairings"), 1), Triple(R.drawable.ic_standings, store.t("standings"), 2)).forEach { (icon, label, idx) ->
             val b = chip(label, tab == idx) { tab = idx; render() }
+            withIcon(b, icon, if (tab == idx) C_GOLD_SOFT else C_WHITE)
             b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 if (idx > 0) leftMargin = dp(8)
             }
@@ -662,7 +710,7 @@ class MainActivity : Activity() {
             val nameEd = edit(store.t("player_name_hint"))
             val deckEd = edit(store.t("deck_hint"))
             col.addView(nameEd); col.addView(space(8)); col.addView(deckEd); col.addView(space(10))
-            val add = goldButton(store.t("add_player")) {
+            val add = goldButton(store.t("add_player"), R.drawable.ic_add_player) {
                 val err = store.addPlayer(fresh(t), nameEd.text.toString(), deckEd.text.toString())
                 if (err != null) toast(store.t(err)) else render()
             }
@@ -762,63 +810,56 @@ class MainActivity : Activity() {
             namesTv.text = matchNamesText(p1?.name ?: "?", p2?.name ?: "?", m.winnerId(), m.p1Id, m.p2Id ?: "")
             c.addView(namesTv)
             c.addView(space(10))
-            val btnRow = row()
-            // Knockout must have a winner: no draw (1-1) option.
-            val options = if (isKnockout) {
-                listOf(Triple("2-0", 2, 0), Triple("2-1", 2, 1), Triple("1-2", 1, 2), Triple("0-2", 0, 2))
-            } else {
-                listOf(Triple("2-0", 2, 0), Triple("2-1", 2, 1), Triple("1-1", 1, 1), Triple("1-2", 1, 2), Triple("0-2", 0, 2))
-            }
+            // v2.0: quick-score buttons — one row per player ("2-0" / "2-1"
+            // = that player wins by that margin) plus a "1-1" draw button
+            // in Swiss rounds (knockout has no draw). Tapping a button
+            // records the result at once; tapping a different button
+            // changes it; the selected button stays gold.
+            val current = if (m.played) m.p1Games to m.p2Games else null
+            val scoreChips = mutableListOf<Pair<Button, QuickScore>>()
             val notPlayedTv = tv(store.t("not_played"), 13f, C_GREY)
-            options.forEach { (label, g1, g2) ->
-                val selected = m.played && m.p1Games == g1 && m.p2Games == g2
-                val b = chip(label, selected) {
-                    // v1.5: re-fetch the FRESH tournament first. In v1.4 this
-                    // handler used the stale `t` captured when the view was
-                    // built, so each tap overwrote the stored tournament from
-                    // the stale base and only the last tapped score survived.
-                    val cur = fresh(t)
-                    if (!cur.finished) {
-                        val err = if (isKnockout) {
-                            store.setKnockoutResult(cur, roundNumber, m.id, g1, g2)
-                        } else {
-                            store.setResult(cur, roundNumber, m.id, g1, g2)
-                            null
-                        }
-                        if (err != null) { toast(store.t(err)); return@chip }
-                        // v1.6: repaint this match's winner marking in place
-                        // (☆ + gold on the winner, nobody on a 1-1 draw).
-                        val w2 = if (g1 > g2) m.p1Id else if (g2 > g1) m.p2Id else null
-                        namesTv.text = matchNamesText(p1?.name ?: "?", p2?.name ?: "?", w2, m.p1Id, m.p2Id ?: "")
-                        // v1.4 BUG FIX: do NOT render() the whole screen for
-                        // a score tap — that rebuilt everything and jumped
-                        // to the top. Just repaint this match's buttons.
-                        options.forEachIndexed { idx, (_, g1b, g2b) ->
-                            val child = btnRow.getChildAt(idx) as? Button ?: return@forEachIndexed
-                            val sel = g1b == g1 && g2b == g2
-                            child.setTextColor(if (sel) C_PLATE_TEXT else C_WHITE)
-                            if (sel) child.setShadowLayer(dp(1).toFloat(), 0f, dp(1).toFloat(), Color.parseColor("#FFF3C4")) else child.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
-                            child.background = plateBackground(sel)
-                        }
-                        notPlayedTv.visibility = View.GONE
-                        // v1.6: this tap may have changed which bottom bar
-                        // applies (e.g. the last Swiss round just completed,
-                        // so the knockout prompt must appear now). Compare
-                        // against the branch this render was built with; if
-                        // it changed, re-render — render() restores scrollY
-                        // on the same screen/tab/tournament (v1.4), so the
-                        // screen still does not jump.
-                        val updatedT = store.tournament(t.id)
-                        if (updatedT != null && bottomBranchOf(updatedT) != bottomBranch) {
-                            render()
-                            return@chip
-                        }
-                    }
-                }
-                b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(3); rightMargin = dp(3) }
-                btnRow.addView(b)
+            fun repaintScores(sel: Pair<Int, Int>) {
+                scoreChips.forEach { (b, q) -> paintScoreChip(b, q.p1Games == sel.first && q.p2Games == sel.second) }
             }
-            c.addView(btnRow)
+            fun recordScore(q: QuickScore) {
+                // v1.5: re-fetch the FRESH tournament first. In v1.4 this
+                // handler used the stale `t` captured when the view was
+                // built, so each tap overwrote the stored tournament from
+                // the stale base and only the last tapped score survived.
+                val cur = fresh(t)
+                if (cur.finished) return
+                if (isKnockout) {
+                    val err = store.setKnockoutResult(cur, roundNumber, m.id, q.p1Games, q.p2Games)
+                    if (err != null) { toast(store.t(err)); return }
+                } else {
+                    store.setResult(cur, roundNumber, m.id, q.p1Games, q.p2Games)
+                }
+                // v1.6: repaint this match's winner marking in place
+                // (☆ + gold on the winner, nobody on a 1-1 draw).
+                val w2 = if (q.p1Games > q.p2Games) m.p1Id else if (q.p2Games > q.p1Games) m.p2Id else null
+                namesTv.text = matchNamesText(p1?.name ?: "?", p2?.name ?: "?", w2, m.p1Id, m.p2Id ?: "")
+                repaintScores(q.p1Games to q.p2Games)
+                notPlayedTv.visibility = View.GONE
+                // v1.6: this tap may have changed which bottom bar
+                // applies (e.g. the last Swiss round just completed,
+                // so the knockout prompt must appear now). Compare
+                // against the branch this render was built with; if
+                // it changed, re-render — render() restores scrollY
+                // on the same screen/tab/tournament (v1.4), so the
+                // screen still does not jump.
+                val updatedT = store.tournament(t.id)
+                if (updatedT != null && bottomBranchOf(updatedT) != bottomBranch) {
+                    render()
+                    return
+                }
+            }
+            c.addView(quickScoreRow(p1?.name ?: "?", listOf(QuickScore.P1_WIN_2_0, QuickScore.P1_WIN_2_1), current, ::recordScore, scoreChips))
+            c.addView(space(6))
+            c.addView(quickScoreRow(p2?.name ?: "?", listOf(QuickScore.P2_WIN_2_0, QuickScore.P2_WIN_2_1), current, ::recordScore, scoreChips))
+            if (!isKnockout) {
+                c.addView(space(6))
+                c.addView(quickScoreRow(store.t("draw"), listOf(QuickScore.DRAW), current, ::recordScore, scoreChips))
+            }
             if (!m.played) c.addView(notPlayedTv)
         }
         return c
@@ -1113,39 +1154,39 @@ class MainActivity : Activity() {
         val p1 = byId[m.p1Id]
         val p2 = m.p2Id?.let { byId[it] }
         val title = "${p1?.name ?: "?"} vs ${p2?.name ?: "?"}"
+        // v2.0: quick-score buttons, same as the Swiss match card — one row
+        // per player ("2-0" / "2-1" = that player wins by that margin).
+        // Knockout has no draw. Tapping a different button changes the
+        // recorded score; the card repaints in place.
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(8), dp(8), dp(8), dp(8))
         }
-        val btnRow = row()
         var dialog: AlertDialog? = null
-        val options = listOf(Triple("2-0", 2, 0), Triple("2-1", 2, 1), Triple("1-2", 1, 2), Triple("0-2", 0, 2))
-        options.forEach { (label, g1, g2) ->
-            val selected = m.played && m.p1Games == g1 && m.p2Games == g2
-            val b = chip(label, selected) {
-                // v1.5: fresh tournament first (same stale-copy bug as Swiss scores).
-                val cur = fresh(t)
-                if (cur.finished) { dialog?.dismiss(); return@chip }
-                val err = store.setKnockoutResult(cur, roundNumber, m.id, g1, g2)
-                if (err != null) { toast(store.t(err)); return@chip }
-                val updated = store.tournament(t.id)
-                    ?.knockoutRounds?.firstOrNull { it.number == roundNumber }
-                    ?.matches?.firstOrNull { it.id == m.id }
-                if (updated != null) {
-                    games1.text = "${updated.p1Games}"
-                    games2.text = "${updated.p2Games}"
-                    // v1.6: winner gets a ☆ + gold + bold, in place.
-                    val w = updated.winnerId()
-                    paintWinnerName(name1, p1?.name ?: "?", w == updated.p1Id, true)
-                    paintWinnerName(name2, p2?.name ?: "?", w == updated.p2Id, true)
-                }
-                dialog?.dismiss()
-                refreshKoAdv?.invoke()
+        val current = if (m.played) m.p1Games to m.p2Games else null
+        fun tap(q: QuickScore) {
+            // v1.5: fresh tournament first (same stale-copy bug as Swiss scores).
+            val cur = fresh(t)
+            if (cur.finished) { dialog?.dismiss(); return }
+            val err = store.setKnockoutResult(cur, roundNumber, m.id, q.p1Games, q.p2Games)
+            if (err != null) { toast(store.t(err)); return }
+            val updated = store.tournament(t.id)
+                ?.knockoutRounds?.firstOrNull { it.number == roundNumber }
+                ?.matches?.firstOrNull { it.id == m.id }
+            if (updated != null) {
+                games1.text = "${updated.p1Games}"
+                games2.text = "${updated.p2Games}"
+                // v1.6: winner gets a ☆ + gold + bold, in place.
+                val w = updated.winnerId()
+                paintWinnerName(name1, p1?.name ?: "?", w == updated.p1Id, true)
+                paintWinnerName(name2, p2?.name ?: "?", w == updated.p2Id, true)
             }
-            b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(3); rightMargin = dp(3) }
-            btnRow.addView(b)
+            dialog?.dismiss()
+            refreshKoAdv?.invoke()
         }
-        col.addView(btnRow)
+        col.addView(quickScoreRow(p1?.name ?: "?", listOf(QuickScore.P1_WIN_2_0, QuickScore.P1_WIN_2_1), current, ::tap))
+        col.addView(space(8))
+        col.addView(quickScoreRow(p2?.name ?: "?", listOf(QuickScore.P2_WIN_2_0, QuickScore.P2_WIN_2_1), current, ::tap))
         dialog = AlertDialog.Builder(this)
             .setTitle(title)
             .setView(col)
@@ -1403,6 +1444,8 @@ class MainActivity : Activity() {
         header.addView(tv(store.t("name"), 14f, C_GOLD, true).apply { layoutParams = lpW(1f) })
         header.addView(tv(store.t("points"), 14f, C_GOLD, true).apply { width = dp(44); gravity = Gravity.CENTER })
         header.addView(tv(store.t("omw"), 14f, C_GOLD, true).apply { width = dp(64); gravity = Gravity.CENTER })
+        // v2.0: game record (GW-GL, e.g. 4-2) in the main row, next to the points.
+        header.addView(tv(store.t("games"), 14f, C_GOLD, true).apply { width = dp(52); gravity = Gravity.CENTER })
         col.addView(header)
         col.addView(space(6))
         standings.forEachIndexed { i, r ->
@@ -1411,7 +1454,8 @@ class MainActivity : Activity() {
             rowView.addView(tv("${i + 1}", 16f, C_GOLD, true).apply { width = dp(32) })
             rowView.addView(tv(r.player.name, 16f, C_WHITE, true).apply { layoutParams = lpW(1f) })
             rowView.addView(tv("${r.points}", 17f, C_WHITE, true).apply { width = dp(44); gravity = Gravity.CENTER })
-            rowView.addView(tv("${(r.omw * 100).toInt()}%", 14f, C_GREY).apply { width = dp(64); gravity = Gravity.CENTER })
+            rowView.addView(tv("${r.omwPct}%", 14f, C_GREY).apply { width = dp(64); gravity = Gravity.CENTER })
+            rowView.addView(tv(r.gameRecord, 14f, C_GREY).apply { width = dp(52); gravity = Gravity.CENTER })
             c.addView(rowView)
             c.addView(tv("${r.wins}${store.t("wins")} • ${r.draws}${store.t("draws")} • ${r.losses}${store.t("losses")}  |  ${store.t("games")}: ${r.gameWins}-${r.gameLosses}  |  ${store.t("game_pct")}: ${(r.gameWinPct * 100).toInt()}%", 13f, C_GREY))
             col.addView(c)

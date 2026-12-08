@@ -15,6 +15,9 @@ data class StandingRow(
 ) {
     val matchesPlayed: Int get() = wins + draws + losses
     val gameWinPct: Double get() = if (gameWins + gameLosses == 0) 0.0 else gameWins.toDouble() / (gameWins + gameLosses)
+    /** v2.0: tiebreak numbers shown in the standings row: OMW% and game record "GW-GL". */
+    val omwPct: Int get() = (omw * 100).toInt()
+    val gameRecord: String get() = "$gameWins-$gameLosses"
 }
 
 object Swiss {

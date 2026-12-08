@@ -30,6 +30,19 @@ data class Match(
 
 data class Round(val number: Int, val matches: List<Match>)
 
+// ---------- v2.0: quick-score buttons ----------
+// A match card shows, for each player, "2-0" / "2-1" buttons (that player
+// wins by that margin) and, in Swiss rounds, a "1-1" draw button. Each
+// button maps to the games to record, so the UI never has to work out
+// which side of the score a tap belongs to.
+enum class QuickScore(val p1Games: Int, val p2Games: Int, val label: String) {
+    P1_WIN_2_0(2, 0, "2-0"),
+    P1_WIN_2_1(2, 1, "2-1"),
+    DRAW(1, 1, "1-1"),
+    P2_WIN_2_1(1, 2, "2-1"),
+    P2_WIN_2_0(0, 2, "2-0")
+}
+
 data class Tournament(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
