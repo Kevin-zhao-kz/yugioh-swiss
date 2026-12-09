@@ -1,7 +1,7 @@
 # 游戏王瑞士轮比赛 App — 项目存档
 
 - 包名：com.yugioh.swiss
-- 当前版本：v2.0（versionCode 11），2026-12-07
+- 当前版本：v2.1（versionCode 12），2026-12-09
 - 语言：Kotlin，原生 Views（不是 Jetpack Compose）
 - 界面语言：设置里可选 Español / 中文 / English，默认 Español
 - 打包：`./build-apk.sh`（本机 Gradle 守护进程 TCP 被拦截，所以用 kotlinc + aapt2 + d8 + zipalign + apksigner 手动打包；工具链在 `tools/`，约 1 GB，不在源码 zip 里）
@@ -32,7 +32,19 @@
 - `app/src/main/java/com/yugioh/swiss/Model.kt` — 数据模型（含淘汰赛、knockoutCut）
 - `app/src/main/java/com/yugioh/swiss/Store.kt` — 本地保存
 - `app/src/main/java/com/yugioh/swiss/Strings.kt` — 三语字符串
-- `app/src/test/...` — 单元测试（SwissTest / KnockoutTest / KnockoutCutTest / StringsTest / BracketTest / KnockoutOnlyTest / QuickScoreTest），`./run-tests.sh` 运行
+- `app/src/main/java/com/yugioh/swiss/ShareFileProvider.kt` — 分享图片用的 ContentProvider（v2.1；项目没有 AndroidX，所以不用 androidx FileProvider）
+- `app/src/test/...` — 单元测试（SwissTest / KnockoutTest / KnockoutCutTest / StringsTest / BracketTest / KnockoutOnlyTest / QuickScoreTest / V21Test），`./run-tests.sh` 运行
+
+## v2.1 新变化
+
+- 回合计时器（第 5 项）：对阵页顶部一张计时器卡片，显示大号时间、开始/暂停、重置。赛区可选 TCG（默认 50 分钟，官方 2.5 版政策）或 OCG（默认 40 分钟）；模式可选倒计时或顺时（正计时），不选默认倒计时；分钟数可调（−/+ 每次 5 分钟，5–180 分钟，留空=赛区默认值）。计时器状态按比赛+轮次保存，横竖屏切换不丢；新一轮自动重新计时；倒计时到 0 会提示「时间到」。退出 App 后正在跑的计时器会丢，从满时长重新开始（运行状态不存文件）
+- 分享战绩（第 6 项）：积分榜页和对阵图页都有分享按钮。积分榜可发文字（按 App 当前语言，如 `1. Kevin - 9 pts (4-2) OMW% 66.7%`，已退赛的选手会标注）或发图片（深色底+金色标题的积分榜卡片，样式照之前确认过的样张，第一名 ☆ + 金框）；对阵图发图片（整个对阵图渲染成图）。走系统分享菜单（ACTION_SEND），文字用 EXTRA_TEXT，图片用 ContentProvider + EXTRA_STREAM，选 WhatsApp 再选群就行
+- 中途退赛（第 7 项）：比赛开始后，选手页每人后面有「退赛」，点一下弹确认框；退赛的人已打的比分保留，积分榜里变灰并标注「已退赛」，之后配对不再排他。剩的人是单数时照常最多 1 人轮空（v1.9 规则）；剩不到 2 个能打的人时不能再生成新一轮
+- 手动调整对阵（第 9 项）：最新一轮还没录比分时，对阵页有「调整对阵」按钮；点开后每名选手一张卡（名字 + 当前对手），点两名选手就交换他们的对手。对阵换完立刻保存；如果换完会造成重复交手（之前打过），先弹警告问一句，确认了才换。已经录了比分的轮次不能再调（换对手会弄乱已录的比分）
+- 季军赛（第 10 项）：可选，默认不打。半决赛打完、点「生成下一轮淘汰赛」时问一句要不要打季军赛（默认不打，官方本来就没有季军赛）；打的话，两位半决赛失利者多一张季军赛卡片（BO3，不能平局），赢的人就是第三名，对阵图下面和积分榜顶部都会显示；不打的话两人并列第三第四，和官方一样
+- 比赛模板（第 12 项）：创建比赛（瑞士轮和纯淘汰赛）的对话框顶部会列出已存的模板，点一下就把模板的设置（轮数、淘汰赛名额、赛区/模式/分钟数）填进对话框，长按删模板；对话框里还有「存为模板」，输个名字就把当前设置存下来。模板存在手机本地 `templates.json`
+- 兼容：v1.0–v2.0 存的比赛文件直接能打开，新字段都有默认值（退赛列表空、计时器 TCG/倒计时/赛区默认时长、没问过季军赛、没有季军赛）；v2.1 存的比赛如果退回旧版打开，新字段会被忽略
+- 单元测试 71/71 通过（原来 54 个 + 新增 17 个 V21Test：计时器默认值和格式、退赛后配对排除、换对手和重复交手检测、半决赛失利者、季军赛、模板存取、分享文字格式、新字段存取、旧文件默认值）
 
 ## v1.3 新变化
 

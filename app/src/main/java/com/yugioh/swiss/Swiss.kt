@@ -81,9 +81,13 @@ object Swiss {
         return t.rounds.any { r -> r.matches.any { m -> m.bye && m.p1Id == pid } }
     }
 
-    /** Generate pairings for [roundNumber]. First round is random; later rounds pair by score. */
+    /** Generate pairings for [roundNumber]. First round is random; later rounds pair by score.
+     *  v2.1 (item 7): dropped players are excluded from the pool entirely —
+     *  they keep their played results in the standings but never get paired
+     *  again. The bye rule then works on the remaining (active) players, so
+     *  an odd active count still leaves at most one bye. */
     fun generatePairings(t: Tournament, roundNumber: Int, random: Random = Random.Default): List<Match> {
-        val standings = computeStandings(t)
+        val standings = computeStandings(t).filter { !t.isDropped(it.player.id) }
         val ordered = if (roundNumber == 1) {
             standings.map { it.player }.shuffled(random)
         } else {
@@ -112,8 +116,138 @@ object Swiss {
         }
         return matches
     }
+
+    // ---------- v2.1 (item 9): manual pairing adjustment ----------
+    /** Result of swapping two players' opponents in a round. */
+    data class SwapResult(val matches: List<Match>, val createsRematch: Boolean)
+
+    /** Swap the opponents of [playerAId] and [playerBId] in [roundNumber]:
+     *  A takes B's opponent and B takes A's. Returns null when either
+     *  player is not in a real (non-bye) match in that round, or when both
+     *  are in the same match. [createsRematch] is true when the swap would
+     *  pair two players who already played each other — the UI warns about
+     *  it but still allows the swap after confirmation. */
+    fun swapOpponents(t: Tournament, roundNumber: Int, playerAId: String, playerBId: String): SwapResult? {
+        if (playerAId == playerBId) return null
+        val round = t.rounds.firstOrNull { it.number == roundNumber } ?: return null
+        val matchA = round.matches.firstOrNull { !it.bye && (it.p1Id == playerAId || it.p2Id == playerAId) } ?: return null
+        val matchB = round.matches.firstOrNull { !it.bye && (it.p1Id == playerBId || it.p2Id == playerBId) } ?: return null
+        if (matchA.id == matchB.id) return null
+        val oppA = if (matchA.p1Id == playerAId) matchA.p2Id else matchA.p1Id
+        val oppB = if (matchB.p1Id == playerBId) matchB.p2Id else matchB.p1Id
+        if (oppA == null || oppB == null) return null
+        val newA = if (matchA.p1Id == playerAId) matchA.copy(p2Id = oppB) else matchA.copy(p1Id = oppB)
+        val newB = if (matchB.p1Id == playerBId) matchB.copy(p2Id = oppA) else matchB.copy(p1Id = oppA)
+        val matches = round.matches.map { when (it.id) {
+            matchA.id -> newA
+            matchB.id -> newB
+            else -> it
+        } }
+        // A rematch is only a problem against an opponent from an EARLIER
+        // round: hasPlayed also sees the current round, but the current
+        // round is unplayed when swaps are allowed, and A/B's current
+        // opponents are oppA/oppB, not each other — so a hit here means a
+        // real earlier-round rematch.
+        val rematch = hasPlayed(t, playerAId, oppB) || hasPlayed(t, playerBId, oppA)
+        return SwapResult(matches, rematch)
+    }
+
+    /** Returns [t] with the two players' opponents swapped in [roundNumber],
+     *  or null when the swap is not possible (see swapOpponents). */
+    fun withSwappedPairing(t: Tournament, roundNumber: Int, playerAId: String, playerBId: String): Tournament? {
+        val swap = swapOpponents(t, roundNumber, playerAId, playerBId) ?: return null
+        val rounds = t.rounds.map { r -> if (r.number == roundNumber) r.copy(matches = swap.matches) else r }
+        return t.copy(rounds = rounds)
+    }
 }
 
+/** Round timer helpers (v2.1, item 5) — pure and unit-testable. */
+object RoundTimer {
+    const val REGION_TCG = "TCG"
+    const val REGION_OCG = "OCG"
+    const val MODE_COUNTDOWN = "countdown"
+    const val MODE_COUNTUP = "countup"
+
+    /** Official Swiss round length: TCG 50 min (policy v2.5), OCG 40 min. */
+    fun defaultMinutesForRegion(region: String): Int = if (region == REGION_OCG) 40 else 50
+
+    /** The duration a tournament actually uses: its own setting when set,
+     *  otherwise its region default. */
+    fun effectiveMinutes(t: Tournament): Int =
+        if (t.timerMinutes > 0) t.timerMinutes else defaultMinutesForRegion(t.timerRegion)
+
+    fun durationMillis(t: Tournament): Long = effectiveMinutes(t) * 60_000L
+
+    /** "MM:SS" for the timer display. Countdown shows the time left
+     *  (clamped at 00:00); count-up shows the elapsed time (it may run past
+     *  the duration). */
+    fun format(elapsedMillis: Long, mode: String, durationMillis: Long): String {
+        val shown = if (mode == MODE_COUNTUP) elapsedMillis.coerceAtLeast(0L)
+            else (durationMillis - elapsedMillis).coerceAtLeast(0L)
+        val totalSeconds = shown / 1000
+        val minutes = totalSeconds / 60
+        val seconds = totalSeconds % 60
+        return "%d:%02d".format(minutes, seconds)
+    }
+
+    /** True once a countdown timer has run out. */
+    fun isExpired(elapsedMillis: Long, mode: String, durationMillis: Long): Boolean =
+        mode != MODE_COUNTUP && elapsedMillis >= durationMillis
+}
+
+/** Share text (v2.1, item 6) — the formatted standings a user sends to a
+ *  group. Rows look like "1. Kevin - 9 pts (4-2) OMW% 66.7%". */
+fun formatStandingsText(t: Tournament, standings: List<StandingRow>, lang: String): String {
+    val sb = StringBuilder()
+    sb.append(Strings.get(lang, "share_standings_title")).append("\n")
+    val roundNo = t.rounds.maxOfOrNull { it.number } ?: 0
+    val info = if (t.date.isNotBlank() && roundNo > 0)
+        "${t.date} · ${Strings.format(lang, "share_round_label", roundNo)}"
+    else if (t.date.isNotBlank()) t.date
+    else if (roundNo > 0) Strings.format(lang, "share_round_label", roundNo)
+    else ""
+    if (info.isNotBlank()) sb.append(info).append("\n")
+    sb.append("\n")
+    standings.forEachIndexed { i, r ->
+        val dropped = if (t.isDropped(r.player.id)) " ${Strings.get(lang, "dropped_suffix")}" else ""
+        sb.append("${i + 1}. ${r.player.name}$dropped - ${r.points} ${Strings.get(lang, "points")} (${r.gameRecord}) ${Strings.get(lang, "omw")} ${r.omwPct}%\n")
+    }
+    return sb.toString().trimEnd()
+}
+
+/** Knockout W-L record per player (item 6 share text for knockout-only
+ *  tournaments, and the KO standings table). Byes are not wins. */
+fun koRecords(t: Tournament): Map<String, Pair<Int, Int>> {
+    val wins = mutableMapOf<String, Int>()
+    val losses = mutableMapOf<String, Int>()
+    for (round in t.knockoutRounds) for (m in round.matches) {
+        if (m.bye || !m.played) continue
+        val w = m.winnerId() ?: continue
+        val loser = if (w == m.p1Id) m.p2Id else m.p1Id
+        wins[w] = (wins[w] ?: 0) + 1
+        if (loser != null) losses[loser] = (losses[loser] ?: 0) + 1
+    }
+    return t.players.associate { it.id to ((wins[it.id] ?: 0) to (losses[it.id] ?: 0)) }
+}
+
+fun formatKoStandingsText(t: Tournament, lang: String): String {
+    val records = koRecords(t)
+    val ordered = t.players.sortedWith(
+        compareByDescending<Player> { records[it.id]?.first ?: 0 }
+            .thenBy { records[it.id]?.second ?: 0 }
+            .thenBy { it.name }
+    )
+    val sb = StringBuilder()
+    sb.append(Strings.get(lang, "share_ko_title")).append("\n")
+    if (t.date.isNotBlank()) sb.append(t.date).append("\n")
+    sb.append("\n")
+    ordered.forEachIndexed { i, p ->
+        val rec = records[p.id] ?: (0 to 0)
+        val dropped = if (t.isDropped(p.id)) " ${Strings.get(lang, "dropped_suffix")}" else ""
+        sb.append("${i + 1}. ${p.name}$dropped - ${rec.first}${Strings.get(lang, "wins")} • ${rec.second}${Strings.get(lang, "losses")}\n")
+    }
+    return sb.toString().trimEnd()
+}
 /** Single-elimination bracket seeded from final Swiss standings (pure, unit-testable). */
 object Knockout {
     /** Number of knockout rounds for a bracket size (log2). */
@@ -214,6 +348,28 @@ object Knockout {
         if (last.matches.size != 1) return null
         return last.matches.first().winnerId()
     }
+
+    // ---------- v2.1 (item 10): third-place match ----------
+    /** Losers of the semifinal round: the last knockout round when it has
+     *  exactly 2 real matches, both played. Empty in every other case
+     *  (not at the semifinal yet, a match unplayed, or a bye in the round). */
+    fun semifinalLosers(t: Tournament, byId: Map<String, Player>): List<Player> {
+        val last = t.knockoutRounds.lastOrNull() ?: return emptyList()
+        if (last.matches.size != 2) return emptyList()
+        if (last.matches.any { it.bye || !it.played }) return emptyList()
+        val losers = mutableListOf<Player>()
+        for (m in last.matches) {
+            val w = m.winnerId() ?: return emptyList()
+            val loserId = if (w == m.p1Id) m.p2Id else m.p1Id
+            val loser = loserId?.let { byId[it] } ?: return emptyList()
+            losers += loser
+        }
+        return losers
+    }
+
+    /** The third-place match between the two semifinal losers. */
+    fun thirdPlaceMatch(loser1: Player, loser2: Player): Match =
+        Match(table = 0, p1Id = loser1.id, p2Id = loser2.id)
 }
 
 /**

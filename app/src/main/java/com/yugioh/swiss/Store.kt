@@ -12,6 +12,7 @@ class Store(private val ctx: Context) {
     private val prefs = ctx.getSharedPreferences("yugioh_swiss", Context.MODE_PRIVATE)
     private val dataFile = File(ctx.filesDir, "tournaments.json")
     private val rosterFile = File(ctx.filesDir, "roster.json")
+    private val templatesFile = File(ctx.filesDir, "templates.json")
 
     var lang: AppLanguage = AppLanguage.fromCode(prefs.getString("lang", "es") ?: "es")
         private set
@@ -21,6 +22,10 @@ class Store(private val ctx: Context) {
 
     /** Saved player library, shared across tournaments. */
     var roster: List<Player> = loadRoster()
+        private set
+
+    /** Saved tournament templates (v2.1, item 12). */
+    var templates: List<TournamentTemplate> = loadTemplates()
         private set
 
     fun t(key: String): String = Strings.get(lang.code, key)
@@ -116,21 +121,75 @@ class Store(private val ctx: Context) {
 
     fun tournament(id: String): Tournament? = tournaments.firstOrNull { it.id == id }
 
-    fun createTournament(name: String, roundsText: String, knockoutCut: Int = 8): Tournament {
+    // ---------- v2.1 (item 12): tournament templates ----------
+    private fun loadTemplates(): List<TournamentTemplate> {
+        return try {
+            if (!templatesFile.exists()) emptyList()
+            else {
+                val arr = JSONArray(templatesFile.readText())
+                (0 until arr.length()).map { tournamentTemplateFromJson(arr.getJSONObject(it)) }
+                    .sortedBy { it.name.lowercase() }
+            }
+        } catch (e: Exception) { emptyList() }
+    }
+
+    private fun persistTemplates(list: List<TournamentTemplate>) {
+        templates = list.sortedBy { it.name.lowercase() }
+        try {
+            val arr = JSONArray()
+            list.forEach { arr.put(it.toJson()) }
+            templatesFile.writeText(arr.toString())
+        } catch (e: Exception) { /* keep in-memory state */ }
+    }
+
+    /** Save a template (replaces one with the same name, case-insensitive). */
+    fun saveTemplate(tpl: TournamentTemplate) {
+        val rest = templates.filter { !it.name.equals(tpl.name, ignoreCase = true) }
+        persistTemplates(rest + tpl)
+    }
+
+    fun deleteTemplate(id: String) { persistTemplates(templates.filter { it.id != id }) }
+
+    /** Create a tournament from a saved template (Swiss or knockout-only). */
+    fun createFromTemplate(tpl: TournamentTemplate, name: String): Tournament {
+        return if (tpl.knockoutOnly) {
+            createKnockoutTournament(name, tpl.timerRegion, tpl.timerMode, tpl.timerMinutes)
+        } else {
+            createTournament(
+                name,
+                if (tpl.totalRounds > 0) tpl.totalRounds.toString() else "",
+                tpl.knockoutCut, tpl.timerRegion, tpl.timerMode, tpl.timerMinutes
+            )
+        }
+    }
+
+    fun createTournament(
+        name: String, roundsText: String, knockoutCut: Int = 8,
+        timerRegion: String = "TCG", timerMode: String = "countdown", timerMinutes: Int = 0
+    ): Tournament {
         val clean = name.trim().ifEmpty { t("new_tournament") }
         val date = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
         val rounds = roundsText.trim().toIntOrNull()
-        val tr = Tournament(name = clean, date = date, totalRounds = rounds ?: 0, knockoutCut = knockoutCut)
+        val tr = Tournament(
+            name = clean, date = date, totalRounds = rounds ?: 0, knockoutCut = knockoutCut,
+            timerRegion = timerRegion, timerMode = timerMode, timerMinutes = timerMinutes
+        )
         persist(listOf(tr) + tournaments)
         return tr
     }
 
     /** v1.7: knockout-only tournament — no Swiss rounds (totalRounds 0),
      *  no knockout cut to choose at creation; the bracket is drawn later. */
-    fun createKnockoutTournament(name: String): Tournament {
+    fun createKnockoutTournament(
+        name: String,
+        timerRegion: String = "TCG", timerMode: String = "countdown", timerMinutes: Int = 0
+    ): Tournament {
         val clean = name.trim().ifEmpty { t("new_tournament") }
         val date = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
-        val tr = Tournament(name = clean, date = date, totalRounds = 0, knockoutCut = 0, knockoutOnly = true)
+        val tr = Tournament(
+            name = clean, date = date, totalRounds = 0, knockoutCut = 0, knockoutOnly = true,
+            timerRegion = timerRegion, timerMode = timerMode, timerMinutes = timerMinutes
+        )
         persist(listOf(tr) + tournaments)
         return tr
     }
@@ -164,12 +223,74 @@ class Store(private val ctx: Context) {
         val cur = fresh(t)
         if (cur.finished) return null
         if (cur.players.size < 4) return "need_players"
+        // v2.1 (item 7): dropped players don't count — with fewer than 2
+        // active players left there is nobody to pair.
+        if (cur.activePlayers.size < 2) return "need_active_players"
         val last = cur.rounds.lastOrNull()
         if (last != null && last.matches.any { !it.played }) return "enter_results_first"
         if (cur.rounds.size >= cur.totalRounds) return "all_rounds_done"
         val next = cur.rounds.size + 1
         update(cur.copy(rounds = cur.rounds + Round(next, Swiss.generatePairings(cur, next))))
         return null
+    }
+
+    // ---------- v2.1 (item 7): mid-tournament dropout ----------
+    /** Drop a player mid-tournament. Their played results stand; they are
+     *  excluded from later pairings. Returns an error key, or null. */
+    fun dropPlayer(t: Tournament, playerId: String): String? {
+        val cur = fresh(t)
+        if (!cur.started || cur.finished) return "cannot_drop"
+        if (playerId !in cur.players.map { it.id }) return "cannot_drop"
+        if (cur.isDropped(playerId)) return null
+        update(cur.copy(droppedPlayerIds = cur.droppedPlayerIds + playerId))
+        return null
+    }
+
+    // ---------- v2.1 (item 9): manual pairing adjustment ----------
+    /** Swap two players' opponents in a round. Returns an error key, or
+     *  null. The caller checks swapOpponents() first for the rematch
+     *  warning; this applies the swap unconditionally. */
+    fun swapPairing(t: Tournament, roundNumber: Int, playerAId: String, playerBId: String): String? {
+        val cur = fresh(t)
+        val swapped = Swiss.withSwappedPairing(cur, roundNumber, playerAId, playerBId) ?: return "swap_invalid"
+        update(swapped)
+        return null
+    }
+
+    // ---------- v2.1 (item 10): third-place match ----------
+    /** Answer the third-place prompt after the semifinals. When [play] is
+     *  true, a match between the two semifinal losers is created; when
+     *  false, the losers tie for 3rd-4th as in official TCG. */
+    fun decideThirdPlace(t: Tournament, play: Boolean) {
+        val cur = fresh(t)
+        if (cur.thirdPlaceAsked) return
+        val match = if (play) {
+            val byId = cur.players.associateBy { it.id }
+            val losers = Knockout.semifinalLosers(cur, byId)
+            if (losers.size == 2) Knockout.thirdPlaceMatch(losers[0], losers[1]) else null
+        } else null
+        update(cur.copy(thirdPlaceAsked = true, thirdPlace = match))
+    }
+
+    /** Record the third-place result (BO3, no draw — like the knockout). */
+    fun setThirdPlaceResult(t: Tournament, p1Games: Int, p2Games: Int): String? {
+        if (p1Games == p2Games) return "knockout_needs_winner"
+        val cur = fresh(t)
+        val m = cur.thirdPlace ?: return "knockout_needs_winner"
+        update(cur.copy(thirdPlace = m.copy(p1Games = p1Games, p2Games = p2Games)))
+        return null
+    }
+
+    // ---------- v2.1 (item 5): round timer settings ----------
+    /** Save timer settings for a tournament. Minutes <= 0 means "region
+     *  default" (stored as 0); a positive value is clamped to 5..180.
+     *  Unknown region/mode fall back to TCG / countdown. */
+    fun setTimerSettings(t: Tournament, region: String, mode: String, minutes: Int) {
+        val cur = fresh(t)
+        val r = if (region == RoundTimer.REGION_OCG) RoundTimer.REGION_OCG else RoundTimer.REGION_TCG
+        val m = if (mode == RoundTimer.MODE_COUNTUP) RoundTimer.MODE_COUNTUP else RoundTimer.MODE_COUNTDOWN
+        val min = if (minutes <= 0) 0 else minutes.coerceIn(5, 180)
+        update(cur.copy(timerRegion = r, timerMode = m, timerMinutes = min))
     }
 
     fun setResult(t: Tournament, roundNumber: Int, matchId: String, p1Games: Int, p2Games: Int) {

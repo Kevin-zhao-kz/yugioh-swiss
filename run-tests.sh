@@ -24,5 +24,5 @@ java -cp "$BUILD/classes:$ROOT/tools/kotlinc/lib/kotlin-stdlib.jar:$JUNIT:$HAMCR
   org.junit.runner.JUnitCore \
   com.yugioh.swiss.SwissTest com.yugioh.swiss.KnockoutTest com.yugioh.swiss.StringsTest \
   com.yugioh.swiss.KnockoutCutTest com.yugioh.swiss.BracketTest com.yugioh.swiss.KnockoutOnlyTest \
-  com.yugioh.swiss.QuickScoreTest \
+  com.yugioh.swiss.QuickScoreTest com.yugioh.swiss.V21Test \
  

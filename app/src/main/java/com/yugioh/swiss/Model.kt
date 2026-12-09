@@ -63,7 +63,22 @@ data class Tournament(
     // v1.7: knockout-only mode — no Swiss rounds at all, straight to a
     // randomly drawn bracket. Old files (field missing) default to false,
     // i.e. the existing Swiss flow.
-    val knockoutOnly: Boolean = false
+    val knockoutOnly: Boolean = false,
+    // v2.1 (item 7): players who dropped out mid-tournament. Dropped
+    // players keep their played results in the standings but are excluded
+    // from all later pairings. Old files default to empty.
+    val droppedPlayerIds: Set<String> = emptySet(),
+    // v2.1 (item 5): round timer settings. Region: "TCG" (50 min) or
+    // "OCG" (40 min). Mode: "countdown" or "countup" (default countdown).
+    // Minutes: 0 = use the region default; a positive value overrides it.
+    val timerRegion: String = "TCG",
+    val timerMode: String = "countdown",
+    val timerMinutes: Int = 0,
+    // v2.1 (item 10): third-place match — optional, default off. Asked
+    // becomes true once the semifinal prompt was answered; thirdPlace is
+    // the match between the two semifinal losers (null when not played).
+    val thirdPlaceAsked: Boolean = false,
+    val thirdPlace: Match? = null
 ) {
     // A tournament counts as started once it has Swiss rounds OR a drawn
     // knockout bracket — for knockout-only tournaments the bracket draw is
@@ -87,6 +102,11 @@ data class Tournament(
             val finalRound = knockoutRounds.lastOrNull() ?: return null
             return finalRound.matches.firstOrNull()?.winnerId()
         }
+    /** v2.1 (item 7): players still in the tournament (not dropped). */
+    val activePlayers: List<Player> get() = players.filter { it.id !in droppedPlayerIds }
+    fun isDropped(playerId: String): Boolean = playerId in droppedPlayerIds
+    /** v2.1 (item 10): winner of the third-place match, if played. */
+    val thirdPlaceWinnerId: String? get() = thirdPlace?.winnerId()
 }
 
 fun defaultRounds(playerCount: Int): Int {
@@ -112,6 +132,21 @@ fun Tournament.toJson(): JSONObject {
     o.put("knockoutRounds", roundsToJson(knockoutRounds))
     o.put("knockoutCut", knockoutCut)
     o.put("knockoutOnly", knockoutOnly)
+    // v2.1
+    val da = JSONArray()
+    droppedPlayerIds.forEach { da.put(it) }
+    o.put("droppedPlayerIds", da)
+    o.put("timerRegion", timerRegion)
+    o.put("timerMode", timerMode)
+    o.put("timerMinutes", timerMinutes)
+    o.put("thirdPlaceAsked", thirdPlaceAsked)
+    if (thirdPlace != null) {
+        val mj = JSONObject()
+        mj.put("id", thirdPlace.id); mj.put("table", thirdPlace.table)
+        mj.put("p1Id", thirdPlace.p1Id); mj.put("p2Id", if (thirdPlace.p2Id == null) JSONObject.NULL else thirdPlace.p2Id)
+        mj.put("bye", thirdPlace.bye); mj.put("p1Games", thirdPlace.p1Games); mj.put("p2Games", thirdPlace.p2Games)
+        o.put("thirdPlace", mj)
+    }
     return o
 }
 
@@ -160,6 +195,18 @@ fun tournamentFromJson(o: JSONObject): Tournament {
         players += Player(j.getString("id"), j.getString("name"), j.optString("deck", ""))
     }
     val rounds = roundsFromJson(o, "rounds")
+    val dropped = mutableSetOf<String>()
+    val da = o.optJSONArray("droppedPlayerIds")
+    if (da != null) for (i in 0 until da.length()) dropped += da.getString(i)
+    val thirdPlace = if (o.isNull("thirdPlace")) null else o.optJSONObject("thirdPlace")?.let { mj ->
+        Match(
+            id = mj.getString("id"), table = mj.optInt("table", 0),
+            p1Id = mj.getString("p1Id"),
+            p2Id = if (mj.isNull("p2Id")) null else mj.getString("p2Id"),
+            bye = mj.optBoolean("bye", false),
+            p1Games = mj.optInt("p1Games", -1), p2Games = mj.optInt("p2Games", -1)
+        )
+    }
     return Tournament(
         id = o.getString("id"), name = o.getString("name"), date = o.optString("date", ""),
         totalRounds = o.optInt("totalRounds", 3), players = players, rounds = rounds,
@@ -169,9 +216,49 @@ fun tournamentFromJson(o: JSONObject): Tournament {
         knockoutDeclined = o.optBoolean("knockoutDeclined", false),
         knockoutFinished = o.optBoolean("knockoutFinished", false),
         knockoutCut = o.optInt("knockoutCut", -1),
-        knockoutOnly = o.optBoolean("knockoutOnly", false)
+        knockoutOnly = o.optBoolean("knockoutOnly", false),
+        droppedPlayerIds = dropped,
+        timerRegion = o.optString("timerRegion", "TCG"),
+        timerMode = o.optString("timerMode", "countdown"),
+        timerMinutes = o.optInt("timerMinutes", 0),
+        thirdPlaceAsked = o.optBoolean("thirdPlaceAsked", false),
+        thirdPlace = thirdPlace
     )
 }
+
+// ---------- v2.1 (item 12): tournament templates ----------
+// A saved tournament setup: format, rounds, knockout cut and timer
+// defaults. Templates live in templates.json (see Store).
+data class TournamentTemplate(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val knockoutOnly: Boolean = false,
+    val totalRounds: Int = 0, // 0 = auto
+    val knockoutCut: Int = 8,
+    val timerRegion: String = "TCG",
+    val timerMode: String = "countdown",
+    val timerMinutes: Int = 50
+) {
+    fun toJson(): JSONObject {
+        val o = JSONObject()
+        o.put("id", id); o.put("name", name); o.put("knockoutOnly", knockoutOnly)
+        o.put("totalRounds", totalRounds); o.put("knockoutCut", knockoutCut)
+        o.put("timerRegion", timerRegion); o.put("timerMode", timerMode)
+        o.put("timerMinutes", timerMinutes)
+        return o
+    }
+}
+
+fun tournamentTemplateFromJson(o: JSONObject): TournamentTemplate = TournamentTemplate(
+    id = o.optString("id", UUID.randomUUID().toString()),
+    name = o.optString("name", ""),
+    knockoutOnly = o.optBoolean("knockoutOnly", false),
+    totalRounds = o.optInt("totalRounds", 0),
+    knockoutCut = o.optInt("knockoutCut", 8),
+    timerRegion = o.optString("timerRegion", "TCG"),
+    timerMode = o.optString("timerMode", "countdown"),
+    timerMinutes = o.optInt("timerMinutes", 50)
+)
 
 /** Valid knockout cut sizes for a given player count (powers of two, 2..32). */
 fun validCutSizes(playerCount: Int): List<Int> =
