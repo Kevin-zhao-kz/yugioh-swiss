@@ -193,6 +193,24 @@ object RoundTimer {
     /** True once a countdown timer has run out. */
     fun isExpired(elapsedMillis: Long, mode: String, durationMillis: Long): Boolean =
         mode != MODE_COUNTUP && elapsedMillis >= durationMillis
+
+    /** Whether a posted tick runnable should keep going: only while it is
+     *  still the current tick, its view is still attached, the displayed
+     *  timer card is for the same tournament+round it ticks for, and that
+     *  timer is running. A stale tick (e.g. the previous round's, after a
+     *  new round was generated) stops instead of writing old time into the
+     *  new round's card. */
+    fun shouldKeepTicking(isCurrentTick: Boolean, displayKey: String?, tickKey: String, viewAttached: Boolean, running: Boolean): Boolean =
+        isCurrentTick && viewAttached && displayKey == tickKey && running
+}
+
+/** Key for the runtime-only timer state: one timer per tournament +
+ *  round, so generating a new round starts a fresh timer. Knockout
+ *  tournaments key on their latest bracket round. */
+fun timerKeyFor(t: Tournament): String {
+    val roundNo = if (t.knockoutStarted) t.knockoutRounds.lastOrNull()?.number ?: 0
+        else t.rounds.lastOrNull()?.number ?: 0
+    return "${t.id}#$roundNo"
 }
 
 /** Share text (v2.1, item 6) — the formatted standings a user sends to a

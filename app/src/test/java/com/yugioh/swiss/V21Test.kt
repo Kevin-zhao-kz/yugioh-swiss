@@ -47,6 +47,50 @@ class V21Test {
         assertFalse(RoundTimer.isExpired(dur * 2, "countup", dur))
     }
 
+    // BUG FIX (v2.1, Dec 9): the timer must reset at the start of every
+    // round. The key is one timer per tournament + round, so a new round
+    // gets a fresh key (and a fresh, stopped timer state).
+    @Test
+    fun timerKeyChangesWithEachRound() {
+        val players = listOf("A", "B", "C", "D").map { Player(name = it) }
+        fun m(table: Int, a: Int, b: Int) =
+            Match(table = table, p1Id = players[a].id, p2Id = players[b].id)
+        val base = Tournament(name = "T", date = "", totalRounds = 3, players = players)
+        // No rounds yet: key ends with #0.
+        assertTrue(timerKeyFor(base).endsWith("#0"))
+        val r1 = base.copy(rounds = listOf(Round(1, listOf(m(1, 0, 1), m(2, 2, 3)))))
+        val key1 = timerKeyFor(r1)
+        assertTrue(key1.endsWith("#1"))
+        // Generating round 2 changes the key: fresh timer, stopped.
+        val r2 = r1.copy(rounds = r1.rounds + Round(2, listOf(m(1, 0, 2), m(2, 1, 3))))
+        val key2 = timerKeyFor(r2)
+        assertTrue(key2.endsWith("#2"))
+        assertNotEquals(key1, key2)
+        // Same round again: same key (viewing it reuses its state).
+        assertEquals(key2, timerKeyFor(r2.copy()))
+        // Knockout tournaments key on their latest bracket round.
+        val ko = base.copy(totalRounds = 0, knockoutSize = 4,
+            knockoutRounds = listOf(Round(1, listOf(m(1, 0, 1), m(2, 2, 3)))))
+        assertTrue(timerKeyFor(ko).endsWith("#1"))
+        val ko2 = ko.copy(knockoutRounds = ko.knockoutRounds +
+            Round(2, listOf(m(1, 0, 1))))
+        assertNotEquals(timerKeyFor(ko), timerKeyFor(ko2))
+    }
+
+    @Test
+    fun staleTickStops() {
+        // All good: the current tick, attached view, same round, running.
+        assertTrue(RoundTimer.shouldKeepTicking(true, "t#2", "t#2", true, true))
+        // Previous round's tick after a new round was generated: stops.
+        assertFalse(RoundTimer.shouldKeepTicking(true, "t#2", "t#1", true, true))
+        // View gone (tab switched / tournament finished / rotated away).
+        assertFalse(RoundTimer.shouldKeepTicking(true, "t#2", "t#2", false, true))
+        // Superseded by a newer tick.
+        assertFalse(RoundTimer.shouldKeepTicking(false, "t#2", "t#2", true, true))
+        // Paused or reset timer.
+        assertFalse(RoundTimer.shouldKeepTicking(true, "t#2", "t#2", true, false))
+    }
+
     // ---------- item 7: mid-tournament dropout ----------
     private fun sixPlayerTournament(dropped: String? = null): Tournament {
         val players = listOf("A", "B", "C", "D", "E", "F").map { Player(name = it) }

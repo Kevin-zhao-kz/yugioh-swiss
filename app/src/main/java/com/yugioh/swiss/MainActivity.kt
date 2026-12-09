@@ -111,6 +111,11 @@ class MainActivity : Activity() {
     private val timerHandler = Handler(Looper.getMainLooper())
     private var timerTick: Runnable? = null
     private var timerTextView: TextView? = null
+    private var timerDisplayKey: String? = null
+    // Which tournament+round key the currently displayed timer card
+    // belongs to (see timerKey). A tick runnable whose key no longer
+    // matches this is stale — its round is over — and must stop instead
+    // of writing old time into the new round's card.
 
     // ---------- v2.1 (item 9): manual pairing adjustment ----------
     private var adjustMode = false
@@ -1503,11 +1508,15 @@ class MainActivity : Activity() {
     // One timer per tournament + round; a new round starts fresh. The
     // state lives in the companion holder, so rotating the phone keeps the
     // running timer (the Activity is recreated, the holder is not).
-    private fun timerKey(t: Tournament): String {
-        val roundNo = if (t.knockoutStarted) t.knockoutRounds.lastOrNull()?.number ?: 0
-            else t.rounds.lastOrNull()?.number ?: 0
-        return "${t.id}#$roundNo"
-    }
+    // BUG FIX (v2.1, Dec 9): the tick runnable used to outlive its round —
+    // after a new round was generated, the old round's runnable kept
+    // firing and writing the old round's time into the new card's
+    // TextView, so the timer never appeared to reset. Now the runnable
+    // stops itself as soon as the displayed card belongs to a different
+    // round (timerDisplayKey), its view is detached, or its timer is no
+    // longer running — and timerCard() also stops any pending stale tick
+    // before building the new card.
+    private fun timerKey(t: Tournament): String = timerKeyFor(t)
 
     private fun timerState(t: Tournament): TimerState =
         timerStates.getOrPut(timerKey(t)) { TimerState() }
@@ -1533,14 +1542,19 @@ class MainActivity : Activity() {
 
     private fun startTimerTick(t: Tournament) {
         stopTimerTick()
+        // The key this runnable ticks for: once the displayed card moves
+        // to another round (new round generated), this runnable is stale
+        // and must stop instead of refreshing the new card with old time.
+        val key = timerKey(t)
         val tick = object : Runnable {
             override fun run() {
+                if (!RoundTimer.shouldKeepTicking(
+                        timerTick === this, timerDisplayKey, key,
+                        timerTextView?.isAttachedToWindow == true,
+                        timerState(t).running
+                    )) return
                 refreshTimerText(t)
-                // Only re-post while this runnable is still the current
-                // tick: a render (new round, settings change) replaces it,
-                // and the old one must stop instead of ticking forever
-                // against the new screen's TextView.
-                if (timerTick === this && timerState(t).running) timerHandler.postDelayed(this, 250)
+                timerHandler.postDelayed(this, 250)
             }
         }
         timerTick = tick
@@ -1551,6 +1565,11 @@ class MainActivity : Activity() {
      *  tournament is in progress: big time, start/pause + reset, and the
      *  region / mode / minutes settings (persisted per tournament). */
     private fun timerCard(t: Tournament): View {
+        // A new round (or a re-render) builds a new card: stop any tick
+        // left over from the previous round right away, and record which
+        // round this card belongs to so a stale tick can recognise itself.
+        stopTimerTick()
+        timerDisplayKey = timerKey(t)
         val c = card()
         c.addView(tv(store.t("timer"), 15f, C_GOLD_SOFT, true))
         c.addView(space(6))
