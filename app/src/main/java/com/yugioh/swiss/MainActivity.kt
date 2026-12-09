@@ -639,7 +639,11 @@ class MainActivity : Activity() {
         }
         tplSection.addView(space(14))
         col.addView(tplSection, 0)
-        col.addView(space(10))
+        // v2.1.1 fix: the "Save as template" button used to be the last
+        // child of this dialog, below the fold and unreachable on phones
+        // where the dialog is taller than the screen (AlertDialog does
+        // not scroll a plain custom view). It now sits directly under
+        // the template section, and the whole dialog scrolls.
         val saveTpl = outlineButton(store.t("template_save")) {
             showSaveTemplateDialog {
                 TournamentTemplate(
@@ -654,10 +658,12 @@ class MainActivity : Activity() {
             }
         }
         saveTpl.layoutParams = lpW()
-        col.addView(saveTpl)
+        col.addView(space(10), 1)
+        col.addView(saveTpl, 2)
+        val scroll = ScrollView(this).apply { addView(col) }
         AlertDialog.Builder(this)
             .setTitle(store.t("knockout_only"))
-            .setView(col)
+            .setView(scroll)
             .setPositiveButton(store.t("create")) { _, _ ->
                 val tr = store.createKnockoutTournament(
                     nameEd.text.toString(),
@@ -789,8 +795,11 @@ class MainActivity : Activity() {
         }
         tplSection.addView(space(14))
         col.addView(tplSection, 0)
-        // Save the current dialog settings as a template.
-        col.addView(space(10))
+        // Save the current dialog settings as a template — placed
+        // directly under the template section (v2.1.1 fix): it used to
+        // be the last child of this dialog, below the fold and
+        // unreachable on phones where the dialog is taller than the
+        // screen (AlertDialog does not scroll a plain custom view).
         val saveTpl = outlineButton(store.t("template_save")) {
             showSaveTemplateDialog {
                 TournamentTemplate(
@@ -805,10 +814,12 @@ class MainActivity : Activity() {
             }
         }
         saveTpl.layoutParams = lpW()
-        col.addView(saveTpl)
+        col.addView(space(10), 1)
+        col.addView(saveTpl, 2)
+        val scroll = ScrollView(this).apply { addView(col) }
         AlertDialog.Builder(this)
             .setTitle(store.t("new_tournament"))
-            .setView(col)
+            .setView(scroll)
             .setPositiveButton(store.t("create")) { _, _ ->
                 val tr = store.createTournament(
                     nameEd.text.toString(), roundsEd.text.toString(), createKoCut,

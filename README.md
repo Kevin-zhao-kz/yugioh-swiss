@@ -1,7 +1,7 @@
 # 游戏王瑞士轮比赛 App — 项目存档
 
 - 包名：com.yugioh.swiss
-- 当前版本：v2.1（versionCode 12），2026-12-09
+- 当前版本：v2.1.1（versionCode 13），2026-12-09
 - 语言：Kotlin，原生 Views（不是 Jetpack Compose）
 - 界面语言：设置里可选 Español / 中文 / English，默认 Español
 - 打包：`./build-apk.sh`（本机 Gradle 守护进程 TCP 被拦截，所以用 kotlinc + aapt2 + d8 + zipalign + apksigner 手动打包；工具链在 `tools/`，约 1 GB，不在源码 zip 里）
@@ -34,6 +34,11 @@
 - `app/src/main/java/com/yugioh/swiss/Strings.kt` — 三语字符串
 - `app/src/main/java/com/yugioh/swiss/ShareFileProvider.kt` — 分享图片用的 ContentProvider（v2.1；项目没有 AndroidX，所以不用 androidx FileProvider）
 - `app/src/test/...` — 单元测试（SwissTest / KnockoutTest / KnockoutCutTest / StringsTest / BracketTest / KnockoutOnlyTest / QuickScoreTest / V21Test），`./run-tests.sh` 运行
+
+## v2.1.1 修复
+
+- 修「存为模板」点不到：创建比赛（瑞士轮和纯淘汰赛）对话框里，「存为模板」按钮原来放在内容最下面；AlertDialog 的自定义视图外面没有 ScrollView，内容超过对话框高度时底部会被直接裁掉，按钮就落在屏幕外面点不到（截图里只能看到按钮顶部一条金边）。修法：①「存为模板」移到模板区正下方（点一下用模板、长按删除的提示下面），不用滚动就能点到；②整个对话框内容包进 ScrollView，内容再长也能滑到底。保存模板的行为不变（输名字、存当前设置到 templates.json）
+- 单元测试仍为 71/71（这次改的是对话框布局，没有可单元测试的逻辑）
 
 ## v2.1 新变化
 
