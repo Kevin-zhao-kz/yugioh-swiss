@@ -153,26 +153,47 @@ class Store(private val ctx: Context) {
     /** Create a tournament from a saved template (Swiss or knockout-only). */
     fun createFromTemplate(tpl: TournamentTemplate, name: String): Tournament {
         return if (tpl.knockoutOnly) {
-            createKnockoutTournament(name, tpl.timerRegion, tpl.timerMode, tpl.timerMinutes)
+            createKnockoutTournament(name, tpl.timerRegion, tpl.timerMode, tpl.timerMinutes, tpl.rulesBranch)
         } else {
             createTournament(
                 name,
                 if (tpl.totalRounds > 0) tpl.totalRounds.toString() else "",
-                tpl.knockoutCut, tpl.timerRegion, tpl.timerMode, tpl.timerMinutes
+                tpl.knockoutCut, tpl.timerRegion, tpl.timerMode, tpl.timerMinutes, tpl.rulesBranch
             )
         }
     }
 
+    // ---------- v2.2 (item 11): data backup / restore ----------
+    /** All persisted data as one versioned JSON backup bundle. */
+    fun exportBackupJson(): String = Backup.encode(tournaments, roster, templates, lang.code)
+
+    /** Replace all data with a backup bundle. The bundle is fully
+     *  validated by Backup.decode BEFORE anything is overwritten, so a
+     *  corrupt file leaves the current data untouched. Returns false
+     *  when the file is not a valid backup. */
+    fun importBackupJson(text: String): Boolean {
+        val data = Backup.decode(text) ?: return false
+        persist(data.tournaments)
+        persistRoster(data.roster)
+        persistTemplates(data.templates)
+        setLanguage(AppLanguage.fromCode(data.langCode))
+        return true
+    }
+
     fun createTournament(
         name: String, roundsText: String, knockoutCut: Int = 8,
-        timerRegion: String = "TCG", timerMode: String = "countdown", timerMinutes: Int = 0
+        timerRegion: String = "TCG", timerMode: String = "countdown", timerMinutes: Int = 0,
+        // v2.2: rules branch chosen at creation; defaults to the timer
+        // region for callers that do not choose separately.
+        rulesBranch: String = timerRegion
     ): Tournament {
         val clean = name.trim().ifEmpty { t("new_tournament") }
         val date = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
         val rounds = roundsText.trim().toIntOrNull()
         val tr = Tournament(
             name = clean, date = date, totalRounds = rounds ?: 0, knockoutCut = knockoutCut,
-            timerRegion = timerRegion, timerMode = timerMode, timerMinutes = timerMinutes
+            timerRegion = timerRegion, timerMode = timerMode, timerMinutes = timerMinutes,
+            rulesBranch = RulesBranch.normalize(rulesBranch, timerRegion)
         )
         persist(listOf(tr) + tournaments)
         return tr
@@ -182,13 +203,15 @@ class Store(private val ctx: Context) {
      *  no knockout cut to choose at creation; the bracket is drawn later. */
     fun createKnockoutTournament(
         name: String,
-        timerRegion: String = "TCG", timerMode: String = "countdown", timerMinutes: Int = 0
+        timerRegion: String = "TCG", timerMode: String = "countdown", timerMinutes: Int = 0,
+        rulesBranch: String = timerRegion
     ): Tournament {
         val clean = name.trim().ifEmpty { t("new_tournament") }
         val date = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
         val tr = Tournament(
             name = clean, date = date, totalRounds = 0, knockoutCut = 0, knockoutOnly = true,
-            timerRegion = timerRegion, timerMode = timerMode, timerMinutes = timerMinutes
+            timerRegion = timerRegion, timerMode = timerMode, timerMinutes = timerMinutes,
+            rulesBranch = RulesBranch.normalize(rulesBranch, timerRegion)
         )
         persist(listOf(tr) + tournaments)
         return tr
@@ -285,6 +308,9 @@ class Store(private val ctx: Context) {
     /** Save timer settings for a tournament. Minutes <= 0 means "region
      *  default" (stored as 0); a positive value is clamped to 5..180.
      *  Unknown region/mode fall back to TCG / countdown. */
+    // NOTE (v2.2): this only changes timer fields. The rules branch is a
+    // separate tournament field and is never touched here, so switching
+    // the timer region mid-tournament cannot change the scoring rules.
     fun setTimerSettings(t: Tournament, region: String, mode: String, minutes: Int) {
         val cur = fresh(t)
         val r = if (region == RoundTimer.REGION_OCG) RoundTimer.REGION_OCG else RoundTimer.REGION_TCG
@@ -293,12 +319,12 @@ class Store(private val ctx: Context) {
         update(cur.copy(timerRegion = r, timerMode = m, timerMinutes = min))
     }
 
-    fun setResult(t: Tournament, roundNumber: Int, matchId: String, p1Games: Int, p2Games: Int) {
+    fun setResult(t: Tournament, roundNumber: Int, matchId: String, p1Games: Int, p2Games: Int, doubleLoss: Boolean = false) {
         // v1.5 (v1.4 bug fix): apply the result to the FRESH stored
         // tournament, not to the possibly-stale copy the caller holds.
         // Applying to the stale base overwrote the stored tournament and
         // dropped every previously tapped score except the last one.
-        update(withResult(fresh(t), roundNumber, matchId, p1Games, p2Games))
+        update(withResult(fresh(t), roundNumber, matchId, p1Games, p2Games, doubleLoss))
     }
 
     fun finishTournament(t: Tournament) { update(fresh(t).copy(finished = true)) }

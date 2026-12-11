@@ -11,20 +11,52 @@ data class StandingRow(
     val losses: Int,
     val gameWins: Int,
     val gameLosses: Int,
-    val omw: Double // opponents' match-win % (0..1)
+    val omw: Double, // opponents' match-win % (0..1)
+    // v2.2 (TCG tiebreakers): opponents' opponents' match-win % and the
+    // sum of squares of the round numbers this player lost in.
+    val oomw: Double = 0.0,
+    val lostRoundSquares: Int = 0
 ) {
     val matchesPlayed: Int get() = wins + draws + losses
     val gameWinPct: Double get() = if (gameWins + gameLosses == 0) 0.0 else gameWins.toDouble() / (gameWins + gameLosses)
     /** v2.0: tiebreak numbers shown in the standings row: OMW% and game record "GW-GL". */
     val omwPct: Int get() = (omw * 100).toInt()
+    val oomwPct: Int get() = (oomw * 100).toInt()
     val gameRecord: String get() = "$gameWins-$gameLosses"
+    /** v2.2: official TCG composite tiebreaker AABBBCCCDDD — points,
+     *  OMW% and OOMW% to one decimal (72.6% -> 726), lost-round squares. */
+    val tiebreakerNumber: String get() = "%02d%03d%03d%03d".format(
+        points,
+        kotlin.math.round(omw * 1000).toInt(),
+        kotlin.math.round(oomw * 1000).toInt(),
+        lostRoundSquares
+    )
 }
 
 object Swiss {
-    /** Points / W-D-L / games, ignoring byes for game stats. Bye = 3 points, counts as a win. */
+    /** Points / W-D-L / games, ignoring byes for game stats. Bye = 3 points, counts as a win.
+     *
+     *  v2.2 branches:
+     *  - TCG: Win 3 / Loss 0, no draws (a double-loss match gives both
+     *    players 0 points and a loss). Tiebreakers in order: total points,
+     *    OMW%, OOMW%, sum of squares of lost round numbers (losing rounds
+     *    2 and 7 = 53). No game-win %, no 1/3 floor. An opponent's
+     *    match-win % is the match points they earned in NON-BYE matches
+     *    divided by 3 x non-bye matches played (a bye is 3 points and a
+     *    win in the standings, but is excluded from both the numerator and
+     *    the denominator; an opponent with no non-bye matches counts as
+     *    0%). OOMW% is the average of the opponents' OMW%. Dropped
+     *    players' played results still count. A legacy 1-1 recorded before
+     *    v2.2 still scores as a draw — the TCG UI simply never offers it.
+     *  - OCG: exactly the pre-v2.2 behaviour — Win 3 / Draw 1 / Loss 0,
+     *    OMW% with the 1/3 floor, then game-win %. */
     fun computeStandings(t: Tournament): List<StandingRow> {
-        val byId = t.players.associateBy { it.id }
-        data class Acc(var pts: Int = 0, var w: Int = 0, var d: Int = 0, var l: Int = 0, var gw: Int = 0, var gl: Int = 0)
+        data class Acc(
+            var pts: Int = 0, var w: Int = 0, var d: Int = 0, var l: Int = 0,
+            var gw: Int = 0, var gl: Int = 0,
+            var nonByePts: Int = 0, var nonByePlayed: Int = 0,
+            var lostSquares: Int = 0
+        )
         val acc = t.players.associate { it.id to Acc() }.toMutableMap()
         val opponents = t.players.associate { it.id to mutableListOf<String>() }.toMutableMap()
         for (round in t.rounds) {
@@ -39,36 +71,76 @@ object Swiss {
                 val a1 = acc[m.p1Id] ?: continue
                 val a2 = acc[p2] ?: continue
                 opponents[m.p1Id]?.add(p2); opponents[p2]?.add(m.p1Id)
+                a1.nonByePlayed++; a2.nonByePlayed++
+                if (m.doubleLoss) {
+                    // Both lose, 0 points, game record unchanged (0-0), and
+                    // the round counts as a lost round for both.
+                    a1.l++; a2.l++
+                    a1.lostSquares += round.number * round.number
+                    a2.lostSquares += round.number * round.number
+                    continue
+                }
                 a1.gw += m.p1Games; a1.gl += m.p2Games
                 a2.gw += m.p2Games; a2.gl += m.p1Games
                 when {
-                    m.p1Games > m.p2Games -> { a1.pts += 3; a1.w++; a2.l++ }
-                    m.p2Games > m.p1Games -> { a2.pts += 3; a2.w++; a1.l++ }
-                    else -> { a1.pts += 1; a2.pts += 1; a1.d++; a2.d++ }
+                    m.p1Games > m.p2Games -> {
+                        a1.pts += 3; a1.nonByePts += 3; a1.w++; a2.l++
+                        a2.lostSquares += round.number * round.number
+                    }
+                    m.p2Games > m.p1Games -> {
+                        a2.pts += 3; a2.nonByePts += 3; a2.w++; a1.l++
+                        a1.lostSquares += round.number * round.number
+                    }
+                    else -> {
+                        a1.pts += 1; a2.pts += 1; a1.nonByePts += 1; a2.nonByePts += 1
+                        a1.d++; a2.d++
+                    }
                 }
             }
         }
-        // Opponent match-win % with the usual 1/3 floor.
-        fun oppMw(pid: String): Double {
+        val isTcg = t.isTcg
+        // One player's match-win %, as used for their opponents' OMW%.
+        fun matchWinPct(pid: String): Double {
             val a = acc[pid] ?: return 0.0
-            val played = a.w + a.d + a.l
-            if (played == 0) return 0.0
-            // match-win % from points, excluding bye wins: recompute from opponents' W/D/L is
-            // approximated by points/ (3*played); bye inflates it, so use wins+draws only.
-            val mw = (a.w * 3.0 + a.d) / (3.0 * played)
-            return max(mw, 1.0 / 3.0)
+            return if (isTcg) {
+                // TCG: non-bye match points / (3 x non-bye matches), no floor.
+                if (a.nonByePlayed == 0) 0.0 else a.nonByePts.toDouble() / (3.0 * a.nonByePlayed)
+            } else {
+                // OCG (pre-v2.2, unchanged): points rate over all played
+                // matches (bye win included), with the usual 1/3 floor.
+                val played = a.w + a.d + a.l
+                if (played == 0) 0.0 else max((a.w * 3.0 + a.d) / (3.0 * played), 1.0 / 3.0)
+            }
         }
-        return t.players.map { p ->
+        val omwById = t.players.associate { p ->
+            val opps = opponents[p.id] ?: emptyList()
+            p.id to if (opps.isEmpty()) 0.0 else opps.map { matchWinPct(it) }.average()
+        }
+        val rows = t.players.map { p ->
             val a = acc[p.id]!!
             val opps = opponents[p.id] ?: emptyList()
-            val omw = if (opps.isEmpty()) 0.0 else opps.map { oppMw(it) }.average()
-            StandingRow(p, a.pts, a.w, a.d, a.l, a.gw, a.gl, omw)
-        }.sortedWith(
-            compareByDescending<StandingRow> { it.points }
-                .thenByDescending { it.omw }
-                .thenByDescending { it.gameWinPct }
-                .thenBy { it.player.name }
-        )
+            val oomw = if (opps.isEmpty()) 0.0 else opps.map { omwById[it] ?: 0.0 }.average()
+            StandingRow(p, a.pts, a.w, a.d, a.l, a.gw, a.gl, omwById[p.id] ?: 0.0, oomw, a.lostSquares)
+        }
+        return if (isTcg) {
+            // OMW%/OOMW% compare at the official one-decimal precision
+            // (the BBB/CCC digits), so near-identical averages tie and
+            // fall through to the next component.
+            rows.sortedWith(
+                compareByDescending<StandingRow> { it.points }
+                    .thenByDescending { kotlin.math.round(it.omw * 1000) }
+                    .thenByDescending { kotlin.math.round(it.oomw * 1000) }
+                    .thenByDescending { it.lostRoundSquares }
+                    .thenBy { it.player.name }
+            )
+        } else {
+            rows.sortedWith(
+                compareByDescending<StandingRow> { it.points }
+                    .thenByDescending { it.omw }
+                    .thenByDescending { it.gameWinPct }
+                    .thenBy { it.player.name }
+            )
+        }
     }
 
     fun hasPlayed(t: Tournament, a: String, b: String): Boolean {
@@ -228,7 +300,8 @@ fun formatStandingsText(t: Tournament, standings: List<StandingRow>, lang: Strin
     sb.append("\n")
     standings.forEachIndexed { i, r ->
         val dropped = if (t.isDropped(r.player.id)) " ${Strings.get(lang, "dropped_suffix")}" else ""
-        sb.append("${i + 1}. ${r.player.name}$dropped - ${r.points} ${Strings.get(lang, "points")} (${r.gameRecord}) ${Strings.get(lang, "omw")} ${r.omwPct}%\n")
+        val extra = if (t.isTcg) " ${Strings.get(lang, "oomw")} ${r.oomwPct}% ${Strings.get(lang, "tiebreaker")} ${r.tiebreakerNumber}" else ""
+        sb.append("${i + 1}. ${r.player.name}$dropped - ${r.points} ${Strings.get(lang, "points")} (${r.gameRecord}) ${Strings.get(lang, "omw")} ${r.omwPct}%$extra\n")
     }
     return sb.toString().trimEnd()
 }

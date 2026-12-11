@@ -17,7 +17,9 @@ import java.io.FileNotFoundException
 class ShareFileProvider : ContentProvider() {
     override fun onCreate(): Boolean = true
 
-    override fun getType(uri: Uri): String? = "image/png"
+    // v2.2: also serves the JSON backup file shared from Settings.
+    override fun getType(uri: Uri): String? =
+        if (uri.lastPathSegment?.endsWith(".json") == true) "application/json" else "image/png"
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
         val name = uri.lastPathSegment ?: throw FileNotFoundException(uri.toString())

@@ -13,13 +13,18 @@ data class Match(
     val p2Id: String?, // null = bye
     val bye: Boolean = false,
     val p1Games: Int = -1, // -1 = not played yet
-    val p2Games: Int = -1
+    val p2Games: Int = -1,
+    // v2.2 (TCG branch): double loss — the match did not finish in time,
+    // both players lose and score 0 points. Recorded explicitly (not as a
+    // 1-1 draw) with game score 0-0, so the game record is unchanged.
+    // Old files default to false.
+    val doubleLoss: Boolean = false
 ) {
-    val played: Boolean get() = bye || (p1Games >= 0 && p2Games >= 0)
-    // winner id, null for draw / not played
+    val played: Boolean get() = bye || doubleLoss || (p1Games >= 0 && p2Games >= 0)
+    // winner id, null for draw / double loss / not played
     fun winnerId(): String? {
         if (bye) return p1Id
-        if (!played) return null
+        if (doubleLoss || !played) return null
         return when {
             p1Games > p2Games -> p1Id
             p2Games > p1Games -> p2Id
@@ -35,12 +40,32 @@ data class Round(val number: Int, val matches: List<Match>)
 // wins by that margin) and, in Swiss rounds, a "1-1" draw button. Each
 // button maps to the games to record, so the UI never has to work out
 // which side of the score a tap belongs to.
-enum class QuickScore(val p1Games: Int, val p2Games: Int, val label: String) {
+enum class QuickScore(val p1Games: Int, val p2Games: Int, val label: String, val doubleLoss: Boolean = false) {
     P1_WIN_2_0(2, 0, "2-0"),
     P1_WIN_2_1(2, 1, "2-1"),
     DRAW(1, 1, "1-1"),
+    // v2.2: TCG branch replaces the draw button with double loss (0-0).
+    // The chip text is the trilingual "double_loss" string, not this label.
+    DOUBLE_LOSS(0, 0, "0-0", doubleLoss = true),
     P2_WIN_2_1(1, 2, "2-1"),
     P2_WIN_2_0(0, 2, "2-0")
+}
+
+// ---------- v2.2: TCG / OCG rules branch ----------
+// Chosen at tournament creation and stored explicitly on the tournament,
+// separately from the timer region: changing timer settings mid-tournament
+// must never change the scoring rules. TCG = Win 3 / Loss 0, no draws
+// (unfinished match = double loss), official tiebreakers. OCG = the
+// pre-v2.2 behaviour (draws, 1/3 OMW floor, game-win % tiebreak), which
+// is also the legacy default for a Tournament built without a branch.
+object RulesBranch {
+    const val TCG = "TCG"
+    const val OCG = "OCG"
+    fun normalize(value: String?, fallback: String): String = when (value) {
+        TCG -> TCG
+        OCG -> OCG
+        else -> if (fallback == OCG) OCG else TCG
+    }
 }
 
 data class Tournament(
@@ -78,8 +103,15 @@ data class Tournament(
     // becomes true once the semifinal prompt was answered; thirdPlace is
     // the match between the two semifinal losers (null when not played).
     val thirdPlaceAsked: Boolean = false,
-    val thirdPlace: Match? = null
+    val thirdPlace: Match? = null,
+    // v2.2: rules branch chosen at creation ("TCG" / "OCG"), independent
+    // of timerRegion. The constructor default is the legacy OCG behaviour
+    // so pre-v2.2 code/tests keep their meaning; the creation dialogs and
+    // Store always set it explicitly, and old JSON files derive it from
+    // their timerRegion (see tournamentFromJson).
+    val rulesBranch: String = RulesBranch.OCG
 ) {
+    val isTcg: Boolean get() = rulesBranch == RulesBranch.TCG
     // A tournament counts as started once it has Swiss rounds OR a drawn
     // knockout bracket — for knockout-only tournaments the bracket draw is
     // the start, so players can no longer be added/removed after it.
@@ -140,11 +172,13 @@ fun Tournament.toJson(): JSONObject {
     o.put("timerMode", timerMode)
     o.put("timerMinutes", timerMinutes)
     o.put("thirdPlaceAsked", thirdPlaceAsked)
+    o.put("rulesBranch", rulesBranch)
     if (thirdPlace != null) {
         val mj = JSONObject()
         mj.put("id", thirdPlace.id); mj.put("table", thirdPlace.table)
         mj.put("p1Id", thirdPlace.p1Id); mj.put("p2Id", if (thirdPlace.p2Id == null) JSONObject.NULL else thirdPlace.p2Id)
         mj.put("bye", thirdPlace.bye); mj.put("p1Games", thirdPlace.p1Games); mj.put("p2Games", thirdPlace.p2Games)
+        mj.put("doubleLoss", thirdPlace.doubleLoss)
         o.put("thirdPlace", mj)
     }
     return o
@@ -158,7 +192,8 @@ private fun roundsToJson(rounds: List<Round>): JSONArray {
         r.matches.forEach { m ->
             val mj = JSONObject(); mj.put("id", m.id); mj.put("table", m.table)
             mj.put("p1Id", m.p1Id); mj.put("p2Id", if (m.p2Id == null) JSONObject.NULL else m.p2Id)
-            mj.put("bye", m.bye); mj.put("p1Games", m.p1Games); mj.put("p2Games", m.p2Games); ma.put(mj)
+            mj.put("bye", m.bye); mj.put("p1Games", m.p1Games); mj.put("p2Games", m.p2Games)
+            mj.put("doubleLoss", m.doubleLoss); ma.put(mj)
         }
         rj.put("matches", ma); ra.put(rj)
     }
@@ -179,7 +214,8 @@ private fun roundsFromJson(o: JSONObject, key: String): List<Round> {
                 p1Id = mj.getString("p1Id"),
                 p2Id = if (mj.isNull("p2Id")) null else mj.getString("p2Id"),
                 bye = mj.optBoolean("bye", false),
-                p1Games = mj.optInt("p1Games", -1), p2Games = mj.optInt("p2Games", -1)
+                p1Games = mj.optInt("p1Games", -1), p2Games = mj.optInt("p2Games", -1),
+                doubleLoss = mj.optBoolean("doubleLoss", false)
             )
         }
         rounds += Round(rj.getInt("number"), matches)
@@ -204,7 +240,8 @@ fun tournamentFromJson(o: JSONObject): Tournament {
             p1Id = mj.getString("p1Id"),
             p2Id = if (mj.isNull("p2Id")) null else mj.getString("p2Id"),
             bye = mj.optBoolean("bye", false),
-            p1Games = mj.optInt("p1Games", -1), p2Games = mj.optInt("p2Games", -1)
+            p1Games = mj.optInt("p1Games", -1), p2Games = mj.optInt("p2Games", -1),
+            doubleLoss = mj.optBoolean("doubleLoss", false)
         )
     }
     return Tournament(
@@ -222,7 +259,13 @@ fun tournamentFromJson(o: JSONObject): Tournament {
         timerMode = o.optString("timerMode", "countdown"),
         timerMinutes = o.optInt("timerMinutes", 0),
         thirdPlaceAsked = o.optBoolean("thirdPlaceAsked", false),
-        thirdPlace = thirdPlace
+        thirdPlace = thirdPlace,
+        // v2.2: old files have no branch — derive it from the timer
+        // region they were created with.
+        rulesBranch = RulesBranch.normalize(
+            if (o.has("rulesBranch")) o.optString("rulesBranch", "") else null,
+            o.optString("timerRegion", "TCG")
+        )
     )
 }
 
@@ -237,7 +280,10 @@ data class TournamentTemplate(
     val knockoutCut: Int = 8,
     val timerRegion: String = "TCG",
     val timerMode: String = "countdown",
-    val timerMinutes: Int = 50
+    val timerMinutes: Int = 50,
+    // v2.2: rules branch saved with the template. Defaults to the timer
+    // region, which is how pre-v2.2 templates behaved.
+    val rulesBranch: String = timerRegion
 ) {
     fun toJson(): JSONObject {
         val o = JSONObject()
@@ -245,6 +291,7 @@ data class TournamentTemplate(
         o.put("totalRounds", totalRounds); o.put("knockoutCut", knockoutCut)
         o.put("timerRegion", timerRegion); o.put("timerMode", timerMode)
         o.put("timerMinutes", timerMinutes)
+        o.put("rulesBranch", rulesBranch)
         return o
     }
 }
@@ -257,7 +304,11 @@ fun tournamentTemplateFromJson(o: JSONObject): TournamentTemplate = TournamentTe
     knockoutCut = o.optInt("knockoutCut", 8),
     timerRegion = o.optString("timerRegion", "TCG"),
     timerMode = o.optString("timerMode", "countdown"),
-    timerMinutes = o.optInt("timerMinutes", 50)
+    timerMinutes = o.optInt("timerMinutes", 50),
+    rulesBranch = RulesBranch.normalize(
+        if (o.has("rulesBranch")) o.optString("rulesBranch", "") else null,
+        o.optString("timerRegion", "TCG")
+    )
 )
 
 /** Valid knockout cut sizes for a given player count (powers of two, 2..32). */
@@ -278,11 +329,17 @@ fun clampCut(requested: Int, playerCount: Int): Int {
 // that application explicit and testable: applying them in sequence, each
 // time to the result of the previous application, keeps every score.
 /** Returns [t] with one Swiss match result set (bye matches are untouched). */
-fun withResult(t: Tournament, roundNumber: Int, matchId: String, p1Games: Int, p2Games: Int): Tournament {
+fun withResult(t: Tournament, roundNumber: Int, matchId: String, p1Games: Int, p2Games: Int, doubleLoss: Boolean = false): Tournament {
     val rounds = t.rounds.map { r ->
         if (r.number != roundNumber) r
         else r.copy(matches = r.matches.map { m ->
-            if (m.id == matchId && !m.bye) m.copy(p1Games = p1Games, p2Games = p2Games) else m
+            if (m.id == matchId && !m.bye) {
+                // v2.2: a double loss is stored as 0-0 + the flag; recording
+                // any normal score clears the flag, so results stay editable
+                // to and from double loss.
+                if (doubleLoss) m.copy(p1Games = 0, p2Games = 0, doubleLoss = true)
+                else m.copy(p1Games = p1Games, p2Games = p2Games, doubleLoss = false)
+            } else m
         })
     }
     return t.copy(rounds = rounds)
@@ -293,7 +350,7 @@ fun withKnockoutResult(t: Tournament, roundNumber: Int, matchId: String, p1Games
     val rounds = t.knockoutRounds.map { r ->
         if (r.number != roundNumber) r
         else r.copy(matches = r.matches.map { m ->
-            if (m.id == matchId && !m.bye) m.copy(p1Games = p1Games, p2Games = p2Games) else m
+            if (m.id == matchId && !m.bye) m.copy(p1Games = p1Games, p2Games = p2Games, doubleLoss = false) else m
         })
     }
     return t.copy(knockoutRounds = rounds)

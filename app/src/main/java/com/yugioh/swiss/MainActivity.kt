@@ -3,6 +3,7 @@ package com.yugioh.swiss
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.net.Uri
@@ -107,6 +108,8 @@ class MainActivity : Activity() {
     }
     companion object {
         private val timerStates = mutableMapOf<String, TimerState>()
+        private const val REQ_BACKUP_EXPORT = 1001
+        private const val REQ_BACKUP_IMPORT = 1002
     }
     private val timerHandler = Handler(Looper.getMainLooper())
     private var timerTick: Runnable? = null
@@ -165,6 +168,20 @@ class MainActivity : Activity() {
     private fun fresh(t: Tournament): Tournament = store.tournament(t.id) ?: t
 
     private fun findScrollView(v: View?): ScrollView? {
+        // v2.2: the landscape pairings screen has two scroll views (timer
+        // left, tables right) — restore the tables one, tagged "main".
+        fun findTagged(view: View?): ScrollView? {
+            if (view == null) return null
+            if (view is ScrollView && view.tag == "main") return view
+            if (view is ViewGroup) {
+                for (i in 0 until view.childCount) {
+                    val found = findTagged(view.getChildAt(i))
+                    if (found != null) return found
+                }
+            }
+            return null
+        }
+        findTagged(v)?.let { return it }
         if (v == null) return null
         if (v is ScrollView) return v
         if (v is ViewGroup) {
@@ -220,7 +237,116 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = Store(this)
+        // v2.2 (landscape): rotation recreates the Activity. Restore
+        // which screen/tab/tournament was open so rotating on the
+        // pairings screen stays there (the timer state itself already
+        // survives in the companion holder).
+        if (savedInstanceState != null) {
+            screen = savedInstanceState.getInt("screen", 0)
+            tab = savedInstanceState.getInt("tab", 0)
+            detailId = savedInstanceState.getString("detailId")
+            koSize = savedInstanceState.getInt("koSize", koSize)
+            adjustMode = savedInstanceState.getBoolean("adjustMode", false)
+        }
         render()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt("screen", screen)
+        outState.putInt("tab", tab)
+        outState.putString("detailId", detailId)
+        outState.putInt("koSize", koSize)
+        outState.putBoolean("adjustMode", adjustMode)
+    }
+
+    // ---------- v2.2 (item 11): backup export / import (SAF) ----------
+    private var pendingImportText: String? = null
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        val uri = data?.data
+        if (resultCode != RESULT_OK || uri == null) return
+        when (requestCode) {
+            REQ_BACKUP_EXPORT -> {
+                try {
+                    val out = contentResolver.openOutputStream(uri, "wt")
+                        ?: throw IllegalStateException("no output stream")
+                    out.use { it.write(store.exportBackupJson().toByteArray(Charsets.UTF_8)) }
+                    toast(store.t("backup_exported"))
+                } catch (e: Exception) {
+                    toast(store.t("backup_export_failed"))
+                }
+            }
+            REQ_BACKUP_IMPORT -> {
+                val text = try {
+                    contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                } catch (e: Exception) { null }
+                // Validate first: a corrupt file changes nothing.
+                val parsed = text?.let { Backup.decode(it) }
+                if (text == null || parsed == null) {
+                    toast(store.t("backup_invalid"))
+                    return
+                }
+                pendingImportText = text
+                AlertDialog.Builder(this)
+                    .setTitle(store.t("backup_import"))
+                    .setMessage(store.tf("backup_import_confirm",
+                        parsed.tournaments.size, parsed.roster.size, parsed.templates.size))
+                    .setPositiveButton(store.t("backup_import")) { _, _ ->
+                        val pending = pendingImportText
+                        pendingImportText = null
+                        if (pending != null && store.importBackupJson(pending)) {
+                            toast(store.t("backup_imported"))
+                            screen = 0; detailId = null; tab = 0
+                            render()
+                        } else {
+                            toast(store.t("backup_invalid"))
+                        }
+                    }
+                    .setNegativeButton(store.t("cancel")) { _, _ -> pendingImportText = null }
+                    .show()
+            }
+        }
+    }
+
+    private fun exportBackupToFile() {
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/json"
+            putExtra(Intent.EXTRA_TITLE, "yugioh-swiss-backup.json")
+        }
+        try { startActivityForResult(intent, REQ_BACKUP_EXPORT) }
+        catch (e: Exception) { toast(store.t("backup_export_failed")) }
+    }
+
+    private fun importBackupFromFile() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/json", "text/plain", "application/octet-stream"))
+        }
+        try { startActivityForResult(intent, REQ_BACKUP_IMPORT) }
+        catch (e: Exception) { toast(store.t("backup_invalid")) }
+    }
+
+    /** Share the backup file through the system share sheet (WhatsApp etc.),
+     *  following the v2.1 share-image pattern. */
+    private fun shareBackup() {
+        try {
+            val dir = java.io.File(cacheDir, "share").apply { mkdirs() }
+            val file = java.io.File(dir, "yugioh-swiss-backup.json")
+            file.writeText(store.exportBackupJson())
+            val uri = Uri.parse("content://com.yugioh.swiss.fileprovider/yugioh-swiss-backup.json")
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/json"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, store.t("backup_share")))
+        } catch (e: Exception) {
+            toast(store.t("backup_export_failed"))
+        }
     }
 
     override fun onDestroy() {
@@ -365,7 +491,8 @@ class MainActivity : Activity() {
         })
         scores.forEach { q ->
             val selected = current != null && current.first == q.p1Games && current.second == q.p2Games
-            val b = chip(q.label, selected) { onTap(q) }
+            // v2.2: the double-loss chip carries its trilingual name.
+            val b = chip(if (q.doubleLoss) store.t("double_loss") else q.label, selected) { onTap(q) }
             b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(3); rightMargin = dp(3) }
             r.addView(b)
             out?.add(b to q)
@@ -394,6 +521,9 @@ class MainActivity : Activity() {
     private fun row(): LinearLayout {
         return LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
     }
+
+    private fun isLandscape(): Boolean =
+        resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     private fun space(h: Int): View = View(this).apply { layoutParams = LinearLayout.LayoutParams(1, dp(h)) }
 
@@ -441,19 +571,23 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
         }
         frame.addView(root, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        // Top bar
+        // Top bar. Landscape height is scarce (the pairings split panes
+        // were squeezed invisible by full-size chrome), so the bar and
+        // the detail header/tabs/bottom bar all shrink in landscape.
+        val landscape = isLandscape()
         val bar = row().apply {
             setBackgroundColor(C_SURFACE)
-            setPadding(dp(16), dp(14), dp(16), dp(14))
+            if (landscape) setPadding(dp(16), dp(6), dp(16), dp(6))
+            else setPadding(dp(16), dp(14), dp(16), dp(14))
             gravity = Gravity.CENTER_VERTICAL
         }
         if (screen != 0) {
-            bar.addView(tv("‹", 30f, C_GOLD).apply {
+            bar.addView(tv("‹", if (landscape) 24f else 30f, C_GOLD).apply {
                 setPadding(0, 0, dp(14), 0)
                 setOnClickListener { screen = 0; render() }
             })
         }
-        bar.addView(tv(store.t("app_title"), 22f, C_GOLD_SOFT, true).apply {
+        bar.addView(tv(store.t("app_title"), if (landscape) 18f else 22f, C_GOLD_SOFT, true).apply {
             layoutParams = lpW(1f)
         })
         bar.addView(tv(store.t("settings"), 16f, C_WHITE).apply {
@@ -552,6 +686,39 @@ class MainActivity : Activity() {
         return col
     }
 
+    // v2.2: TCG / OCG rules-branch choice for the creation dialogs.
+    // Returns the section view and a refresh lambda (for template loads).
+    // Selecting a branch also points the timer region at the same branch
+    // and clears any custom minutes, so the branch default applies
+    // (TCG 50 / OCG 40); the timer can still be adjusted afterwards
+    // without changing the scoring rules.
+    private fun rulesBranchSection(get: () -> String, onSelect: (String) -> Unit): Pair<View, () -> Unit> {
+        val section = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        section.addView(tv(store.t("rules_branch"), 16f, C_WHITE, true))
+        section.addView(space(8))
+        val chipsRow = row()
+        val chips = mutableMapOf<String, Button>()
+        fun refresh() {
+            chips.forEach { (r, b) ->
+                val sel = get() == r
+                b.setTextColor(if (sel) C_PLATE_TEXT else C_WHITE)
+                b.background = plateBackground(sel)
+            }
+        }
+        listOf(RulesBranch.TCG to "TCG", RulesBranch.OCG to "OCG").forEach { (r, label) ->
+            val b = chip(label, get() == r) { onSelect(r); refresh() }
+            b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = dp(3); rightMargin = dp(3)
+            }
+            chips[r] = b
+            chipsRow.addView(b)
+        }
+        section.addView(chipsRow)
+        section.addView(space(6))
+        section.addView(tv(store.t("rules_branch_note"), 13f, C_GREY))
+        return section to { refresh() }
+    }
+
     // v1.7: knockout-only creation — name only. No rounds, no knockout cut:
     // the bracket is drawn at random once players are added.
     // v2.1: timer settings + templates (item 5, item 12).
@@ -566,6 +733,9 @@ class MainActivity : Activity() {
         col.addView(tv(store.t("ko_only_create_note"), 14f, C_GREY))
         var createTimerRegion = RoundTimer.REGION_TCG
         var createTimerMode = RoundTimer.MODE_COUNTDOWN
+        var createRulesBranch = RulesBranch.TCG
+        lateinit var minutesEdRef: EditText
+        val branchInsertIndex = col.childCount
         col.addView(space(14))
         col.addView(tv(store.t("timer_settings"), 16f, C_WHITE, true))
         col.addView(space(8))
@@ -606,7 +776,16 @@ class MainActivity : Activity() {
         }
         col.addView(modeRow); col.addView(space(6))
         val minutesEd = edit("${store.t("timer_minutes")} (${store.t("rounds_auto")})", InputType.TYPE_CLASS_NUMBER)
+        minutesEdRef = minutesEd
         col.addView(minutesEd)
+        val (branchSection, refreshBranchChips) = rulesBranchSection({ createRulesBranch }) { r ->
+            createRulesBranch = r
+            createTimerRegion = r; refreshRegionChips()
+            minutesEdRef.setText("")
+        }
+        // Branch choice sits above the timer settings in the dialog.
+        col.addView(branchSection, branchInsertIndex)
+        col.addView(space(14), branchInsertIndex + 1)
         // Templates (knockout-only ones), inserted at the top.
         val tplSection = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -622,6 +801,7 @@ class MainActivity : Activity() {
             val tplRow = row()
             koTpls.forEach { tpl ->
                 val b = chip(tpl.name, false) {
+                    createRulesBranch = tpl.rulesBranch; refreshBranchChips()
                     createTimerRegion = tpl.timerRegion; refreshRegionChips()
                     createTimerMode = tpl.timerMode; refreshModeChips()
                     minutesEd.setText(if (tpl.timerMinutes > 0) tpl.timerMinutes.toString() else "")
@@ -658,7 +838,8 @@ class MainActivity : Activity() {
                     knockoutCut = 0,
                     timerRegion = createTimerRegion,
                     timerMode = createTimerMode,
-                    timerMinutes = minutesEd.text.toString().trim().toIntOrNull() ?: 0
+                    timerMinutes = minutesEd.text.toString().trim().toIntOrNull() ?: 0,
+                    rulesBranch = createRulesBranch
                 )
             }
         }
@@ -673,7 +854,8 @@ class MainActivity : Activity() {
                 val tr = store.createKnockoutTournament(
                     nameEd.text.toString(),
                     createTimerRegion, createTimerMode,
-                    minutesEd.text.toString().trim().toIntOrNull() ?: 0
+                    minutesEd.text.toString().trim().toIntOrNull() ?: 0,
+                    createRulesBranch
                 )
                 detailId = tr.id; tab = 0; screen = 2; selectedRoster.clear(); render()
             }
@@ -694,6 +876,9 @@ class MainActivity : Activity() {
         // optional custom duration (empty = region default).
         var createTimerRegion = RoundTimer.REGION_TCG
         var createTimerMode = RoundTimer.MODE_COUNTDOWN
+        var createRulesBranch = RulesBranch.TCG
+        lateinit var minutesEdRef: EditText
+        val branchInsertIndex = col.childCount
         col.addView(space(14))
         col.addView(tv(store.t("timer_settings"), 16f, C_WHITE, true))
         col.addView(space(8))
@@ -734,7 +919,16 @@ class MainActivity : Activity() {
         }
         col.addView(modeRow); col.addView(space(6))
         val minutesEd = edit("${store.t("timer_minutes")} (${store.t("rounds_auto")})", InputType.TYPE_CLASS_NUMBER)
+        minutesEdRef = minutesEd
         col.addView(minutesEd)
+        val (branchSection, refreshBranchChips) = rulesBranchSection({ createRulesBranch }) { r ->
+            createRulesBranch = r
+            createTimerRegion = r; refreshRegionChips()
+            minutesEdRef.setText("")
+        }
+        // Branch choice sits above the timer settings in the dialog.
+        col.addView(branchSection, branchInsertIndex)
+        col.addView(space(14), branchInsertIndex + 1)
         // Knockout cut chosen at creation: No knockout / Top 2 / 4 / 8 / 16 / 32. Default Top 8.
         col.addView(space(14))
         col.addView(tv(store.t("knockout_at_creation"), 16f, C_WHITE, true))
@@ -778,6 +972,7 @@ class MainActivity : Activity() {
                 val b = chip(tpl.name, false) {
                     roundsEd.setText(if (tpl.totalRounds > 0) tpl.totalRounds.toString() else "")
                     createKoCut = tpl.knockoutCut; refreshKoChips()
+                    createRulesBranch = tpl.rulesBranch; refreshBranchChips()
                     createTimerRegion = tpl.timerRegion; refreshRegionChips()
                     createTimerMode = tpl.timerMode; refreshModeChips()
                     minutesEd.setText(if (tpl.timerMinutes > 0) tpl.timerMinutes.toString() else "")
@@ -814,7 +1009,8 @@ class MainActivity : Activity() {
                     knockoutCut = createKoCut,
                     timerRegion = createTimerRegion,
                     timerMode = createTimerMode,
-                    timerMinutes = minutesEd.text.toString().trim().toIntOrNull() ?: 0
+                    timerMinutes = minutesEd.text.toString().trim().toIntOrNull() ?: 0,
+                    rulesBranch = createRulesBranch
                 )
             }
         }
@@ -829,7 +1025,8 @@ class MainActivity : Activity() {
                 val tr = store.createTournament(
                     nameEd.text.toString(), roundsEd.text.toString(), createKoCut,
                     createTimerRegion, createTimerMode,
-                    minutesEd.text.toString().trim().toIntOrNull() ?: 0
+                    minutesEd.text.toString().trim().toIntOrNull() ?: 0,
+                    createRulesBranch
                 )
                 detailId = tr.id; tab = 0; screen = 2; koSize = if (createKoCut > 0) createKoCut else 4; selectedRoster.clear(); render()
             }
@@ -891,6 +1088,23 @@ class MainActivity : Activity() {
         col.addView(group)
         col.addView(space(12))
         col.addView(tv(store.t("language_note"), 14f, C_GREY))
+        // v2.2 (item 11): data backup / restore.
+        col.addView(space(20))
+        col.addView(tv(store.t("backup"), 20f, C_WHITE, true))
+        col.addView(space(8))
+        col.addView(tv(store.t("backup_note"), 14f, C_GREY))
+        col.addView(space(12))
+        val exportBtn = goldButton(store.t("backup_export")) { exportBackupToFile() }
+        exportBtn.layoutParams = lpW()
+        col.addView(exportBtn)
+        col.addView(space(8))
+        val shareBtn = outlineButton(store.t("backup_share")) { shareBackup() }
+        shareBtn.layoutParams = lpW()
+        col.addView(shareBtn)
+        col.addView(space(8))
+        val importBtn = outlineButton(store.t("backup_import")) { importBackupFromFile() }
+        importBtn.layoutParams = lpW()
+        col.addView(importBtn)
         col.addView(space(8))
         col.addView(tv(store.t("about"), 14f, C_GREY))
         col.addView(space(8))
@@ -952,9 +1166,8 @@ class MainActivity : Activity() {
     // ---------- detail ----------
     private fun detailView(t: Tournament): View {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        col.addView(tv(t.name, 20f, C_WHITE, true).apply { setPadding(dp(16), dp(12), dp(16), dp(4)) })
-        col.addView(tv("${t.date} • ${t.players.size} ${store.t("player_count")}", 14f, C_GREY).apply { setPadding(dp(16), 0, dp(16), 0) })
-        col.addView(tv(when {
+        val landscape = isLandscape()
+        val cutLabel = when {
             // v1.7: a knockout-only tournament shows its mode (and the
             // bracket size once drawn) instead of a Swiss knockout cut.
             t.knockoutOnly && t.knockoutStarted -> store.tf("knockout_cut_set", t.knockoutSize)
@@ -962,15 +1175,34 @@ class MainActivity : Activity() {
             t.knockoutCut > 0 -> store.tf("knockout_cut_set", t.knockoutCut)
             t.knockoutCut == 0 -> store.t("knockout_cut_none")
             else -> store.t("knockout_cut_unset")
-        }, 14f, C_GOLD_SOFT, true).apply { setPadding(dp(16), dp(4), dp(16), 0) })
+        }
+        if (landscape) {
+            // One compact header line instead of three stacked lines, so
+            // the pairings split panes keep most of the short height.
+            val head = row().apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(16), dp(6), dp(16), 0)
+            }
+            head.addView(tv(t.name, 16f, C_WHITE, true))
+            head.addView(tv("  •  ${t.date} • ${t.players.size} ${store.t("player_count")} • ${t.rulesBranch} • $cutLabel", 13f, C_GREY))
+            col.addView(head)
+        } else {
+            col.addView(tv(t.name, 20f, C_WHITE, true).apply { setPadding(dp(16), dp(12), dp(16), dp(4)) })
+            col.addView(tv("${t.date} • ${t.players.size} ${store.t("player_count")} • ${t.rulesBranch}", 14f, C_GREY).apply { setPadding(dp(16), 0, dp(16), 0) })
+            col.addView(tv(cutLabel, 14f, C_GOLD_SOFT, true).apply { setPadding(dp(16), dp(4), dp(16), 0) })
+        }
         if (t.finished) {
             val label = if (t.knockoutFinished) store.t("knockout_finished") else store.t("tournament_finished")
-            col.addView(tv("★ $label", 16f, C_GOLD_SOFT, true).apply { setPadding(dp(16), dp(8), dp(16), 0) })
+            col.addView(tv("★ $label", 16f, C_GOLD_SOFT, true).apply { setPadding(dp(16), if (landscape) dp(2) else dp(8), dp(16), 0) })
         }
-        val tabs = row().apply { setPadding(dp(16), dp(12), dp(16), dp(12)) }
+        val tabs = row().apply {
+            if (landscape) setPadding(dp(16), dp(6), dp(16), dp(6))
+            else setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
         // v2.0: real vector icons instead of the 👥 / ⚔️ / 🏆 emoji.
         listOf(Triple(R.drawable.ic_players, store.t("players"), 0), Triple(R.drawable.ic_pairings, store.t("pairings"), 1), Triple(R.drawable.ic_standings, store.t("standings"), 2)).forEach { (icon, label, idx) ->
             val b = chip(label, tab == idx) { tab = idx; render() }
+            if (landscape) b.minHeight = dp(36)
             withIcon(b, icon, if (tab == idx) C_GOLD_SOFT else C_WHITE)
             b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 if (idx > 0) leftMargin = dp(8)
@@ -1141,7 +1373,7 @@ class MainActivity : Activity() {
                     val err = store.setKnockoutResult(cur, roundNumber, m.id, q.p1Games, q.p2Games)
                     if (err != null) { toast(store.t(err)); return }
                 } else {
-                    store.setResult(cur, roundNumber, m.id, q.p1Games, q.p2Games)
+                    store.setResult(cur, roundNumber, m.id, q.p1Games, q.p2Games, q.doubleLoss)
                 }
                 // v1.6: repaint this match's winner marking in place
                 // (☆ + gold on the winner, nobody on a 1-1 draw).
@@ -1167,7 +1399,13 @@ class MainActivity : Activity() {
             c.addView(quickScoreRow(p2?.name ?: "?", listOf(QuickScore.P2_WIN_2_0, QuickScore.P2_WIN_2_1), current, ::recordScore, scoreChips))
             if (!isKnockout) {
                 c.addView(space(6))
-                c.addView(quickScoreRow(store.t("draw"), listOf(QuickScore.DRAW), current, ::recordScore, scoreChips))
+                // v2.2: TCG has no draws — the 1-1 button becomes double
+                // loss (both 0 points). OCG keeps the 1-1 draw button.
+                if (t.isTcg) {
+                    c.addView(quickScoreRow(store.t("double_loss"), listOf(QuickScore.DOUBLE_LOSS), current, ::recordScore, scoreChips))
+                } else {
+                    c.addView(quickScoreRow(store.t("draw"), listOf(QuickScore.DRAW), current, ::recordScore, scoreChips))
+                }
             }
             if (!m.played) c.addView(notPlayedTv)
         }
@@ -1564,49 +1802,66 @@ class MainActivity : Activity() {
     /** The timer card shown at the top of the pairings tab while a
      *  tournament is in progress: big time, start/pause + reset, and the
      *  region / mode / minutes settings (persisted per tournament). */
-    private fun timerCard(t: Tournament): View {
+    private fun timerCard(t: Tournament, compact: Boolean = false): View {
         // A new round (or a re-render) builds a new card: stop any tick
         // left over from the previous round right away, and record which
         // round this card belongs to so a stale tick can recognise itself.
         stopTimerTick()
         timerDisplayKey = timerKey(t)
         val c = card()
+        if (compact) c.setPadding(dp(16), dp(10), dp(16), dp(10))
         c.addView(tv(store.t("timer"), 15f, C_GOLD_SOFT, true))
-        c.addView(space(6))
-        val timeTv = tv(RoundTimer.format(0L, t.timerMode, RoundTimer.durationMillis(t)), 40f, C_WHITE, true).apply {
+        c.addView(space(if (compact) 4 else 6))
+        val timeTv = tv(RoundTimer.format(0L, t.timerMode, RoundTimer.durationMillis(t)), if (compact) 34f else 40f, C_WHITE, true).apply {
             gravity = Gravity.CENTER
         }
         c.addView(timeTv)
         timerTextView = timeTv
         refreshTimerText(t)
-        c.addView(space(8))
         // Settings row: region (TCG/OCG), mode (countdown/count-up), minutes -/+.
-        val settingsRow = row().apply { gravity = Gravity.CENTER_VERTICAL }
+        // v2.2 landscape: the timer lives in the narrow left pane, so the
+        // region and mode chips get one row each (compact) instead of
+        // four squeezed into one row. Portrait keeps the single row.
         // Switching region resets the duration to that region's
         // default (minutes = 0 means "region default"); the -/+ buttons
-        // below set an explicit custom duration.
-        listOf(RoundTimer.REGION_TCG to "TCG", RoundTimer.REGION_OCG to "OCG").forEach { (r, label) ->
-            val b = chip(label, t.timerRegion == r) {
+        // below set an explicit custom duration. This only changes the
+        // timer — never the tournament's rules branch.
+        val regionChips = listOf(RoundTimer.REGION_TCG to "TCG", RoundTimer.REGION_OCG to "OCG").map { (r, label) ->
+            chip(label, t.timerRegion == r) {
                 val cur = fresh(t)
                 timerState(cur).reset()
                 store.setTimerSettings(cur, r, cur.timerMode, 0)
                 render()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(3); rightMargin = dp(3) }
             }
-            b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(3); rightMargin = dp(3) }
-            settingsRow.addView(b)
         }
-        listOf(RoundTimer.MODE_COUNTDOWN to store.t("timer_countdown"), RoundTimer.MODE_COUNTUP to store.t("timer_countup")).forEach { (m, label) ->
-            val b = chip(label, t.timerMode == m) {
+        val modeChips = listOf(RoundTimer.MODE_COUNTDOWN to store.t("timer_countdown"), RoundTimer.MODE_COUNTUP to store.t("timer_countup")).map { (m, label) ->
+            chip(label, t.timerMode == m) {
                 val cur = fresh(t)
                 timerState(cur).reset()
                 store.setTimerSettings(cur, cur.timerRegion, m, cur.timerMinutes)
                 render()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(3); rightMargin = dp(3) }
             }
-            b.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(3); rightMargin = dp(3) }
-            settingsRow.addView(b)
         }
-        c.addView(settingsRow)
-        c.addView(space(8))
+        if (compact) (regionChips + modeChips).forEach { it.minHeight = dp(36) }
+        val settingsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        if (compact) {
+            val regionRow = row().apply { gravity = Gravity.CENTER_VERTICAL }
+            regionChips.forEach { regionRow.addView(it) }
+            settingsBox.addView(regionRow)
+            settingsBox.addView(space(6))
+            val modeRow = row().apply { gravity = Gravity.CENTER_VERTICAL }
+            modeChips.forEach { modeRow.addView(it) }
+            settingsBox.addView(modeRow)
+        } else {
+            val settingsRow = row().apply { gravity = Gravity.CENTER_VERTICAL }
+            regionChips.forEach { settingsRow.addView(it) }
+            modeChips.forEach { settingsRow.addView(it) }
+            settingsBox.addView(settingsRow)
+        }
         val minRow = row().apply { gravity = Gravity.CENTER_VERTICAL }
         minRow.addView(tv(store.t("timer_minutes"), 14f, C_GREY))
         val minusBtn = chip("−", false) {
@@ -1617,6 +1872,7 @@ class MainActivity : Activity() {
             render()
         }
         minusBtn.layoutParams = LinearLayout.LayoutParams(dp(48), ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(8) }
+        if (compact) minusBtn.minHeight = dp(36)
         minRow.addView(minusBtn)
         minRow.addView(tv("${RoundTimer.effectiveMinutes(t)}", 18f, C_WHITE, true).apply {
             gravity = Gravity.CENTER
@@ -1630,9 +1886,8 @@ class MainActivity : Activity() {
             render()
         }
         plusBtn.layoutParams = LinearLayout.LayoutParams(dp(48), ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(8) }
+        if (compact) plusBtn.minHeight = dp(36)
         minRow.addView(plusBtn)
-        c.addView(minRow)
-        c.addView(space(10))
         // Start / pause + reset.
         val btnRow = row()
         val st = timerState(t)
@@ -1660,7 +1915,25 @@ class MainActivity : Activity() {
         }
         resetBtn.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(6) }
         btnRow.addView(resetBtn)
-        c.addView(btnRow)
+        if (compact) {
+            // Start/pause right under the time so it is visible without
+            // scrolling the short left pane; settings scroll below it.
+            startBtn.minHeight = dp(44)
+            resetBtn.minHeight = dp(44)
+            c.addView(space(6))
+            c.addView(btnRow)
+            c.addView(space(8))
+            c.addView(settingsBox)
+            c.addView(space(6))
+            c.addView(minRow)
+        } else {
+            c.addView(space(8))
+            c.addView(settingsBox)
+            c.addView(space(8))
+            c.addView(minRow)
+            c.addView(space(10))
+            c.addView(btnRow)
+        }
         if (st.running) startTimerTick(t)
         return c
     }
@@ -1773,7 +2046,7 @@ class MainActivity : Activity() {
         // can tell whether the branch changed (e.g. Swiss just completed).
         bottomBranch = bottomBranchOf(t)
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val scroll = ScrollView(this)
+        val scroll = ScrollView(this).apply { tag = "main" }
         val inner = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), 0, dp(16), dp(8))
@@ -1781,8 +2054,13 @@ class MainActivity : Activity() {
         val byId = t.players.associateBy { it.id }
         // v2.1 (item 5): round timer on the pairings screen while the
         // tournament is in progress.
-        if (t.started && !t.finished) {
-            inner.addView(timerCard(t))
+        // v2.2 (landscape): in landscape the timer block goes in a left
+        // pane and the tables scroll on the right; portrait keeps the
+        // timer at the top of the single column, unchanged.
+        val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val timerView: View? = if (t.started && !t.finished) timerCard(t, compact = landscape) else null
+        if (timerView != null && !landscape) {
+            inner.addView(timerView)
             inner.addView(space(8))
         }
         // v1.5: knockout is shown as a bracket (对阵图), not a list.
@@ -1850,12 +2128,35 @@ class MainActivity : Activity() {
                 inner.addView(space(8))
             }
         }
-        scroll.addView(inner)
-        col.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        if (landscape && timerView != null) {
+            // Left: per-round timer block (its own scroll, so every timer
+            // button stays reachable in the short landscape height).
+            // Right: each table's match cards/buttons, scrollable.
+            val split = row()
+            val leftScroll = ScrollView(this)
+            val leftInner = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), 0, dp(8), dp(8))
+            }
+            leftInner.addView(timerView)
+            leftScroll.addView(leftInner)
+            leftScroll.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.1f)
+            split.addView(leftScroll)
+            scroll.addView(inner)
+            scroll.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.9f)
+            split.addView(scroll)
+            col.addView(split, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        } else {
+            scroll.addView(inner)
+            col.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        }
         if (!t.finished) {
             val bottom = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(16), dp(8), dp(16), dp(16))
+                // Landscape: slimmer bar, buttons side by side where
+                // there are two, so the split panes keep the height.
+                if (landscape) setPadding(dp(16), dp(6), dp(16), dp(8))
+                else setPadding(dp(16), dp(8), dp(16), dp(16))
             }
             when {
                 t.knockoutStarted -> {
@@ -1891,9 +2192,10 @@ class MainActivity : Activity() {
                         }
                     }
                     adv.layoutParams = lpW()
+                    if (landscape) adv.minHeight = dp(44)
                     adv.isEnabled = allPlayed
                     bottom.addView(adv)
-                    val koHint = tv(store.t("enter_results_first"), 13f, C_GREY).apply { setPadding(0, dp(8), 0, 0) }
+                    val koHint = tv(store.t("enter_results_first"), 13f, C_GREY).apply { setPadding(0, if (landscape) dp(4) else dp(8), 0, 0) }
                     koHint.visibility = if (allPlayed) View.GONE else View.VISIBLE
                     bottom.addView(koHint)
                     // v1.5: bracket scores are entered in place (dialog, no
@@ -1921,9 +2223,10 @@ class MainActivity : Activity() {
                         if (err != null) toast(store.t(err)) else render()
                     }
                     draw.layoutParams = lpW()
+                    if (landscape) draw.minHeight = dp(44)
                     draw.isEnabled = t.players.size >= 2
                     bottom.addView(draw)
-                    bottom.addView(space(8))
+                    bottom.addView(space(if (landscape) 4 else 8))
                     bottom.addView(tv(store.t("ko_only_hint"), 13f, C_GREY))
                 }
                 t.swissComplete -> {
@@ -1938,6 +2241,7 @@ class MainActivity : Activity() {
                                 .show()
                         }
                         fin.layoutParams = lpW()
+                        if (landscape) fin.minHeight = dp(44)
                         bottom.addView(fin)
                     } else {
                         // Swiss is done: ask whether to enter the knockout stage.
@@ -1976,19 +2280,32 @@ class MainActivity : Activity() {
                             sizeRow.addView(b)
                         }
                         qc.addView(sizeRow)
-                        qc.addView(space(12))
+                        qc.addView(space(if (landscape) 8 else 12))
                         val start = goldButton(store.t("start_knockout")) {
                             val err = store.startKnockout(fresh(t), koSize)
                             if (err != null) toast(store.t(err)) else render()
                         }
-                        start.layoutParams = lpW()
-                        qc.addView(start)
-                        qc.addView(space(8))
                         val no = outlineButton(store.t("no_knockout")) {
                             store.declineKnockout(fresh(t)); render()
                         }
-                        no.layoutParams = lpW()
-                        qc.addView(no)
+                        if (landscape) {
+                            // Side by side: the stacked card would squeeze
+                            // the split panes out of the short height.
+                            start.minHeight = dp(44)
+                            no.minHeight = dp(44)
+                            val btnRow = row()
+                            start.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(4) }
+                            no.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(4) }
+                            btnRow.addView(start)
+                            btnRow.addView(no)
+                            qc.addView(btnRow)
+                        } else {
+                            start.layoutParams = lpW()
+                            qc.addView(start)
+                            qc.addView(space(8))
+                            no.layoutParams = lpW()
+                            qc.addView(no)
+                        }
                         bottom.addView(qc)
                     }
                 }
@@ -1997,10 +2314,7 @@ class MainActivity : Activity() {
                         val err = store.generateRound(fresh(t))
                         if (err != null) toast(store.t(err)) else render()
                     }
-                    gen.layoutParams = lpW()
                     gen.isEnabled = t.players.size >= 4 && t.rounds.size < t.totalRounds
-                    bottom.addView(gen)
-                    bottom.addView(space(8))
                     val fin = outlineButton(store.t("finish_tournament")) {
                         AlertDialog.Builder(this)
                             .setTitle(store.t("finish_tournament"))
@@ -2009,8 +2323,22 @@ class MainActivity : Activity() {
                             .setNegativeButton(store.t("cancel"), null)
                             .show()
                     }
-                    fin.layoutParams = lpW()
-                    bottom.addView(fin)
+                    if (landscape) {
+                        gen.minHeight = dp(44)
+                        fin.minHeight = dp(44)
+                        val btnRow = row()
+                        gen.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(4) }
+                        fin.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(4) }
+                        btnRow.addView(gen)
+                        btnRow.addView(fin)
+                        bottom.addView(btnRow)
+                    } else {
+                        gen.layoutParams = lpW()
+                        bottom.addView(gen)
+                        bottom.addView(space(8))
+                        fin.layoutParams = lpW()
+                        bottom.addView(fin)
+                    }
                 }
             }
             col.addView(bottom)
@@ -2267,7 +2595,12 @@ class MainActivity : Activity() {
             rowView.addView(tv("${r.omwPct}%", 14f, C_GREY).apply { width = dp(64); gravity = Gravity.CENTER })
             rowView.addView(tv(r.gameRecord, 14f, C_GREY).apply { width = dp(52); gravity = Gravity.CENTER })
             c.addView(rowView)
-            c.addView(tv("${r.wins}${store.t("wins")} • ${r.draws}${store.t("draws")} • ${r.losses}${store.t("losses")}  |  ${store.t("games")}: ${r.gameWins}-${r.gameLosses}  |  ${store.t("game_pct")}: ${(r.gameWinPct * 100).toInt()}%", 13f, C_GREY))
+            val detailLine = if (t.isTcg) {
+                "${r.wins}${store.t("wins")} • ${r.draws}${store.t("draws")} • ${r.losses}${store.t("losses")}  |  ${store.t("games")}: ${r.gameWins}-${r.gameLosses}  |  ${store.t("oomw")}: ${r.oomwPct}%  |  ${store.t("tiebreaker")}: ${r.tiebreakerNumber}"
+            } else {
+                "${r.wins}${store.t("wins")} • ${r.draws}${store.t("draws")} • ${r.losses}${store.t("losses")}  |  ${store.t("games")}: ${r.gameWins}-${r.gameLosses}  |  ${store.t("game_pct")}: ${(r.gameWinPct * 100).toInt()}%"
+            }
+            c.addView(tv(detailLine, 13f, C_GREY))
             col.addView(c)
             col.addView(space(6))
         }

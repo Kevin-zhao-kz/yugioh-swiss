@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run the JVM unit tests without Gradle (the daemon cannot run in this VM):
 # kotlinc + JUnitCore. Only the pure-logic sources are compiled (Model,
-# Swiss, Strings) — MainActivity/Store need the Android runtime and are
+# Swiss, Strings, Backup) — MainActivity/Store need the Android runtime and are
 # covered by the APK build instead. Usage: ./run-tests.sh
 set -e
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -19,10 +19,11 @@ java -Xmx1024m -cp "$KOTLIN_CP" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
   "$ROOT/app/src/main/java/com/yugioh/swiss/Model.kt" \
   "$ROOT/app/src/main/java/com/yugioh/swiss/Swiss.kt" \
   "$ROOT/app/src/main/java/com/yugioh/swiss/Strings.kt" \
+  "$ROOT/app/src/main/java/com/yugioh/swiss/Backup.kt" \
   "$ROOT/app/src/test/java/com/yugioh/swiss/"*.kt
 java -cp "$BUILD/classes:$ROOT/tools/kotlinc/lib/kotlin-stdlib.jar:$JUNIT:$HAMCREST:$JSON" \
   org.junit.runner.JUnitCore \
   com.yugioh.swiss.SwissTest com.yugioh.swiss.KnockoutTest com.yugioh.swiss.StringsTest \
   com.yugioh.swiss.KnockoutCutTest com.yugioh.swiss.BracketTest com.yugioh.swiss.KnockoutOnlyTest \
-  com.yugioh.swiss.QuickScoreTest com.yugioh.swiss.V21Test \
+  com.yugioh.swiss.QuickScoreTest com.yugioh.swiss.V21Test com.yugioh.swiss.V22Test \
  
